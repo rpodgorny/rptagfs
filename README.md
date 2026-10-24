@@ -153,6 +153,51 @@ the source directory:
 Files and tags inside the special `_all` / `_untagged` directories cannot be
 created there directly.
 
+## Tags as extended attributes
+
+A file seen inside one tag directory doesn't tell you its other tags. Every
+file therefore exposes its full tag set as xattrs, wherever it is viewed from:
+one `user.tag.<tag>` attribute (empty value) per tag, plus a read-only,
+comma-joined `user.xdg.tags` (the name KDE/Dolphin uses).
+
+```sh
+$ getfattr rolling_stones/gimme.mp3          # list tags
+user.tag.live
+user.tag.london
+user.tag.rolling_stones
+user.xdg.tags
+
+$ setfattr -n user.tag.music rolling_stones/gimme.mp3   # add a tag
+$ setfattr -x user.tag.live  rolling_stones/gimme.mp3   # remove a tag
+$ setfattr -n user.tag.music _all/*.mp3                 # tag many files
+```
+
+`getfattr`/`setfattr` come with the `attr` package. Adding or removing a tag
+moves the file in the source tree, exactly like moving it between tag
+directories. Removing a tag the file doesn't have fails with `ENODATA`; tag
+names containing `/`, `.`, `..`, `_all` and `_untagged` are rejected.
+Directories have no xattrs.
+
+### Midnight Commander
+
+mc has no xattr support of its own, but its user menu (`F2`) can drive
+`getfattr`/`setfattr` on the current or selected files. Add to
+`~/.config/mc/menu`:
+
+```
+t       Show tags
+	getfattr --absolute-names %s | sed -n 's/^user\.tag\.//p'
+
+a       Add tag to selected files
+	setfattr -n "user.tag.%{Tag to add}" %s
+
+r       Remove tag from selected files
+	setfattr -x "user.tag.%{Tag to remove}" %s
+```
+
+Removing the tag of the directory you're in makes the file leave the panel;
+`Ctrl-R` refreshes it.
+
 ## Development
 
 The [`Justfile`](./Justfile) wraps the common tasks:
