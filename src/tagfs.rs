@@ -59,6 +59,17 @@ fn parse_xattr_name(name: &str) -> XattrName<'_> {
     }
 }
 
+/// Whether a tag set through an xattr would be a usable directory name that
+/// does not collide with the special directories at the root.
+fn valid_tag_name(tag: &str) -> bool {
+    !tag.is_empty()
+        && !tag.contains('/')
+        && tag != "."
+        && tag != ".."
+        && tag != SPECIAL_ALL_NAME
+        && tag != SPECIAL_UNTAGGED_NAME
+}
+
 /// Answer an xattr read the way the kernel asks for it: size 0 is a probe
 /// for the length, a buffer too small for the data is ERANGE.
 fn xattr_reply(data: Vec<u8>, size: u32) -> FuseResult<ReplyXAttr> {
@@ -68,6 +79,20 @@ fn xattr_reply(data: Vec<u8>, size: u32) -> FuseResult<ReplyXAttr> {
         Err(libc::ERANGE.into())
     } else {
         Ok(ReplyXAttr::Data(Bytes::from(data)))
+    }
+}
+
+/// xattr_reply for getxattr. fuse3 0.9.0 sends ReplyXAttr::Size from
+/// getxattr with a positive ERANGE in the header; the kernel rejects that
+/// write and the session dies. So answer the probe with the
+/// fuse_getxattr_out struct (size, padding) ourselves, as plain data.
+fn getxattr_reply(data: Vec<u8>, size: u32) -> FuseResult<ReplyXAttr> {
+    match xattr_reply(data, size)? {
+        ReplyXAttr::Size(len) => {
+            let out = [len.to_ne_bytes(), 0u32.to_ne_bytes()].concat();
+            Ok(ReplyXAttr::Data(Bytes::from(out)))
+        }
+        reply => Ok(reply),
     }
 }
 
@@ -1866,7 +1891,92 @@ impl Filesystem for TagFs {
                 .into_bytes(),
             _ => return Err(libc::ENODATA.into()),
         };
-        xattr_reply(data, size)
+        getxattr_reply(data, size)
+    }
+
+    async fn setxattr(
+        &self,
+        _req: Request,
+        inode: u64,
+        name: &OsStr,
+        _value: &[u8],
+        flags: u32,
+        _position: u32,
+    ) -> FuseResult<()> {
+        block_in_place(|| {
+            let name_str = name.to_string_lossy();
+            log::debug!("setxattr: inode={} name={:?}", inode, name_str);
+
+            let mut state = self.state.write().unwrap();
+            let basename = match state.inode_table.get(inode) {
+                Some(InodeEntry::File(bn)) => bn.clone(),
+                Some(_) => return Err(libc::ENOTSUP.into()),
+                None => return Err(libc::ENOENT.into()),
+            };
+            let tag = match parse_xattr_name(&name_str) {
+                XattrName::Tag(tag) => tag,
+                XattrName::XdgTags => return Err(libc::EPERM.into()),
+                XattrName::Other => return Err(libc::ENOTSUP.into()),
+            };
+            if !valid_tag_name(tag) {
+                return Err(libc::EINVAL.into());
+            }
+
+            let has_tag = state
+                .files
+                .get(&basename)
+                .ok_or(Errno::from(libc::ENOENT))?
+                .tags
+                .contains(tag);
+            if has_tag {
+                if flags & libc::XATTR_CREATE as u32 != 0 {
+                    return Err(libc::EEXIST.into());
+                }
+                return Ok(());
+            }
+            if flags & libc::XATTR_REPLACE as u32 != 0 {
+                return Err(libc::ENODATA.into());
+            }
+
+            let to_add = BTreeSet::from([tag.to_string()]);
+            state
+                .add_remove_tags(&basename, &to_add, &BTreeSet::new(), &self.root)
+                .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))
+        })
+    }
+
+    async fn removexattr(&self, _req: Request, inode: u64, name: &OsStr) -> FuseResult<()> {
+        block_in_place(|| {
+            let name_str = name.to_string_lossy();
+            log::debug!("removexattr: inode={} name={:?}", inode, name_str);
+
+            let mut state = self.state.write().unwrap();
+            let basename = match state.inode_table.get(inode) {
+                Some(InodeEntry::File(bn)) => bn.clone(),
+                Some(_) => return Err(libc::ENODATA.into()),
+                None => return Err(libc::ENOENT.into()),
+            };
+            let tag = match parse_xattr_name(&name_str) {
+                XattrName::Tag(tag) => tag,
+                XattrName::XdgTags => return Err(libc::EPERM.into()),
+                XattrName::Other => return Err(libc::ENODATA.into()),
+            };
+
+            let has_tag = state
+                .files
+                .get(&basename)
+                .ok_or(Errno::from(libc::ENOENT))?
+                .tags
+                .contains(tag);
+            if !has_tag {
+                return Err(libc::ENODATA.into());
+            }
+
+            let to_remove = BTreeSet::from([tag.to_string()]);
+            state
+                .add_remove_tags(&basename, &BTreeSet::new(), &to_remove, &self.root)
+                .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))
+        })
     }
 }
 
@@ -4370,8 +4480,23 @@ mod tests {
         let ino = file_ino(&tagfs, "heavy.mp3");
 
         let name = OsStr::new("user.tag.rock");
-        let reply = tagfs.getxattr(req(), ino, name, 0).await.unwrap();
-        assert!(matches!(reply, ReplyXAttr::Size(0)));
+        let reply = tagfs.getxattr(req(), ino, name, 4096).await.unwrap();
+        assert!(xattr_data(reply).is_empty());
+    }
+
+    /// The probe answer must be a fuse_getxattr_out sent as data, not
+    /// ReplyXAttr::Size: fuse3 0.9.0 sends that one with a positive ERANGE
+    /// in the header and the kernel drops the whole session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn getxattr_size_probe_is_getxattr_out_struct() {
+        let dir = tempdir().unwrap();
+        let tagfs = make_test_tagfs(dir.path());
+        let ino = file_ino(&tagfs, "heavy.mp3");
+
+        let name = OsStr::new("user.xdg.tags");
+        let data = xattr_data(tagfs.getxattr(req(), ino, name, 0).await.unwrap());
+        let len = "music,rock".len() as u32;
+        assert_eq!(data, [len.to_ne_bytes(), 0u32.to_ne_bytes()].concat());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4450,5 +4575,195 @@ mod tests {
         let name = OsStr::new("user.tag.music");
         let err = tagfs.getxattr(req(), 9999, name, 0).await.unwrap_err();
         assert_eq!(err, libc::ENOENT.into());
+    }
+
+    fn file_tags(tagfs: &TagFs, bn: &str) -> BTreeSet<String> {
+        tagfs.state.read().unwrap().files[bn].tags.clone()
+    }
+
+    fn tagset(tags: &[&str]) -> BTreeSet<String> {
+        tags.iter().map(|t| t.to_string()).collect()
+    }
+
+    async fn set_tag(tagfs: &TagFs, ino: u64, name: &str, flags: u32) -> FuseResult<()> {
+        tagfs
+            .setxattr(req(), ino, OsStr::new(name), b"", flags, 0)
+            .await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn setxattr_adds_tag_and_moves_file() {
+        let dir = tempdir().unwrap();
+        let tagfs = make_test_tagfs(dir.path());
+        let ino = file_ino(&tagfs, "song.mp3");
+
+        set_tag(&tagfs, ino, "user.tag.rock", 0).await.unwrap();
+
+        assert_eq!(file_tags(&tagfs, "song.mp3"), tagset(&["music", "rock"]));
+        assert!(dir.path().join("music/rock/song.mp3").exists());
+        assert!(!dir.path().join("music/song.mp3").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn setxattr_new_tag_creates_it() {
+        let dir = tempdir().unwrap();
+        let tagfs = make_test_tagfs(dir.path());
+        let ino = file_ino(&tagfs, "readme.txt");
+
+        set_tag(&tagfs, ino, "user.tag.docs", 0).await.unwrap();
+
+        assert_eq!(file_tags(&tagfs, "readme.txt"), tagset(&["docs"]));
+        assert!(dir.path().join("docs/readme.txt").exists());
+        let state = tagfs.state.read().unwrap();
+        assert!(state.get_avail_tags(&BTreeSet::new()).contains("docs"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn setxattr_existing_tag_is_noop() {
+        let dir = tempdir().unwrap();
+        let tagfs = make_test_tagfs(dir.path());
+        let ino = file_ino(&tagfs, "song.mp3");
+
+        set_tag(&tagfs, ino, "user.tag.music", 0).await.unwrap();
+
+        assert_eq!(file_tags(&tagfs, "song.mp3"), tagset(&["music"]));
+        assert!(dir.path().join("music/song.mp3").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn setxattr_create_flag_on_existing_tag_is_eexist() {
+        let dir = tempdir().unwrap();
+        let tagfs = make_test_tagfs(dir.path());
+        let ino = file_ino(&tagfs, "song.mp3");
+
+        let flags = libc::XATTR_CREATE as u32;
+        let err = set_tag(&tagfs, ino, "user.tag.music", flags)
+            .await
+            .unwrap_err();
+        assert_eq!(err, libc::EEXIST.into());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn setxattr_replace_flag_on_missing_tag_is_enodata() {
+        let dir = tempdir().unwrap();
+        let tagfs = make_test_tagfs(dir.path());
+        let ino = file_ino(&tagfs, "song.mp3");
+
+        let flags = libc::XATTR_REPLACE as u32;
+        let err = set_tag(&tagfs, ino, "user.tag.rock", flags)
+            .await
+            .unwrap_err();
+        assert_eq!(err, libc::ENODATA.into());
+        assert_eq!(file_tags(&tagfs, "song.mp3"), tagset(&["music"]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn setxattr_invalid_tag_name_is_einval() {
+        let dir = tempdir().unwrap();
+        let tagfs = make_test_tagfs(dir.path());
+        let ino = file_ino(&tagfs, "song.mp3");
+
+        for name in [
+            "user.tag.",
+            "user.tag.a/b",
+            "user.tag..",
+            "user.tag...",
+            "user.tag._all",
+            "user.tag._untagged",
+        ] {
+            let err = set_tag(&tagfs, ino, name, 0).await.unwrap_err();
+            assert_eq!(err, libc::EINVAL.into(), "{name}");
+        }
+        assert_eq!(file_tags(&tagfs, "song.mp3"), tagset(&["music"]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn setxattr_xdg_tags_is_eperm() {
+        let dir = tempdir().unwrap();
+        let tagfs = make_test_tagfs(dir.path());
+        let ino = file_ino(&tagfs, "song.mp3");
+
+        let err = set_tag(&tagfs, ino, "user.xdg.tags", 0).await.unwrap_err();
+        assert_eq!(err, libc::EPERM.into());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn setxattr_unknown_name_is_enotsup() {
+        let dir = tempdir().unwrap();
+        let tagfs = make_test_tagfs(dir.path());
+        let ino = file_ino(&tagfs, "song.mp3");
+
+        let err = set_tag(&tagfs, ino, "user.comment", 0).await.unwrap_err();
+        assert_eq!(err, libc::ENOTSUP.into());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn setxattr_on_dir_is_enotsup() {
+        let dir = tempdir().unwrap();
+        let tagfs = make_test_tagfs(dir.path());
+
+        let err = set_tag(&tagfs, ROOT_INODE, "user.tag.music", 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err, libc::ENOTSUP.into());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removexattr_removes_tag_and_moves_file() {
+        let dir = tempdir().unwrap();
+        let tagfs = make_test_tagfs(dir.path());
+        let ino = file_ino(&tagfs, "heavy.mp3");
+
+        tagfs
+            .removexattr(req(), ino, OsStr::new("user.tag.music"))
+            .await
+            .unwrap();
+
+        assert_eq!(file_tags(&tagfs, "heavy.mp3"), tagset(&["rock"]));
+        assert!(dir.path().join("rock/heavy.mp3").exists());
+        assert!(!dir.path().join("music/rock/heavy.mp3").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removexattr_last_tag_makes_file_untagged() {
+        let dir = tempdir().unwrap();
+        let tagfs = make_test_tagfs(dir.path());
+        let ino = file_ino(&tagfs, "pic.jpg");
+
+        tagfs
+            .removexattr(req(), ino, OsStr::new("user.tag.photos"))
+            .await
+            .unwrap();
+
+        assert!(file_tags(&tagfs, "pic.jpg").is_empty());
+        assert!(dir.path().join("pic.jpg").exists());
+        let state = tagfs.state.read().unwrap();
+        assert!(state.get_untagged_files().contains("pic.jpg"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removexattr_missing_tag_is_enodata() {
+        let dir = tempdir().unwrap();
+        let tagfs = make_test_tagfs(dir.path());
+        let ino = file_ino(&tagfs, "song.mp3");
+
+        let err = tagfs
+            .removexattr(req(), ino, OsStr::new("user.tag.rock"))
+            .await
+            .unwrap_err();
+        assert_eq!(err, libc::ENODATA.into());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removexattr_xdg_tags_is_eperm() {
+        let dir = tempdir().unwrap();
+        let tagfs = make_test_tagfs(dir.path());
+        let ino = file_ino(&tagfs, "song.mp3");
+
+        let err = tagfs
+            .removexattr(req(), ino, OsStr::new("user.xdg.tags"))
+            .await
+            .unwrap_err();
+        assert_eq!(err, libc::EPERM.into());
     }
 }
