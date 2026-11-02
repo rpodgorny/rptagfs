@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2021"
 
 [dependencies]
-fuse3 = { version = "0.9", features = ["tokio-runtime", "unprivileged"] }
+fuse3 = { version = "0.10", features = ["tokio-runtime", "unprivileged"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 log = "0.4"

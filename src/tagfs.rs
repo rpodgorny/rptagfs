@@ -82,27 +82,6 @@ fn xattr_reply(data: Vec<u8>, size: u32) -> FuseResult<ReplyXAttr> {
     }
 }
 
-/// xattr_reply for getxattr. fuse3 0.9.0 sends ReplyXAttr::Size from
-/// getxattr with a positive ERANGE in the header; the kernel rejects that
-/// write and the session dies. So answer the probe with the
-/// fuse_getxattr_out struct (size, padding) ourselves, as plain data.
-///
-/// Workaround only, for the upstream bug
-/// https://github.com/Sherlock-Holo/fuse3/issues/130 (fixed on master,
-/// unreleased; release requested in #140). Once a fixed fuse3 is out and
-/// Cargo.toml is bumped, delete this, call xattr_reply from getxattr, make
-/// getxattr_size_probe_is_getxattr_out_struct expect ReplyXAttr::Size, and
-/// re-check on a real mount (`getfattr -n user.xdg.tags`). See FUSE3_BUG.md.
-fn getxattr_reply(data: Vec<u8>, size: u32) -> FuseResult<ReplyXAttr> {
-    match xattr_reply(data, size)? {
-        ReplyXAttr::Size(len) => {
-            let out = [len.to_ne_bytes(), 0u32.to_ne_bytes()].concat();
-            Ok(ReplyXAttr::Data(Bytes::from(out)))
-        }
-        reply => Ok(reply),
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SpecialKind {
     All,
@@ -989,9 +968,7 @@ impl TagFs {
 impl Filesystem for TagFs {
     async fn init(&self, _req: Request) -> FuseResult<ReplyInit> {
         log::info!("Filesystem initialized");
-        Ok(ReplyInit {
-            max_write: NonZeroU32::new(16 * 1024).unwrap(),
-        })
+        Ok(ReplyInit::new(NonZeroU32::new(16 * 1024).unwrap()))
     }
 
     async fn destroy(&self, _req: Request) {
@@ -1898,7 +1875,7 @@ impl Filesystem for TagFs {
                 .into_bytes(),
             _ => return Err(libc::ENODATA.into()),
         };
-        getxattr_reply(data, size)
+        xattr_reply(data, size)
     }
 
     async fn setxattr(
@@ -4491,21 +4468,16 @@ mod tests {
         assert!(xattr_data(reply).is_empty());
     }
 
-    /// The probe answer must be a fuse_getxattr_out sent as data, not
-    /// ReplyXAttr::Size: fuse3 0.9.0 sends that one with a positive ERANGE
-    /// in the header and the kernel drops the whole session.
-    /// Pins the getxattr_reply workaround; flip to expect ReplyXAttr::Size
-    /// once fuse3 is bumped past the fix (fuse3#130).
     #[tokio::test(flavor = "multi_thread")]
-    async fn getxattr_size_probe_is_getxattr_out_struct() {
+    async fn getxattr_size_probe_returns_size() {
         let dir = tempdir().unwrap();
         let tagfs = make_test_tagfs(dir.path());
         let ino = file_ino(&tagfs, "heavy.mp3");
 
         let name = OsStr::new("user.xdg.tags");
-        let data = xattr_data(tagfs.getxattr(req(), ino, name, 0).await.unwrap());
+        let reply = tagfs.getxattr(req(), ino, name, 0).await.unwrap();
         let len = "music,rock".len() as u32;
-        assert_eq!(data, [len.to_ne_bytes(), 0u32.to_ne_bytes()].concat());
+        assert!(matches!(reply, ReplyXAttr::Size(n) if n == len));
     }
 
     #[tokio::test(flavor = "multi_thread")]
