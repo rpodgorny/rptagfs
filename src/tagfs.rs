@@ -1546,8 +1546,10 @@ impl Filesystem for TagFs {
                 return Err(libc::EPERM.into());
             }
 
-            // Compute child tag set
+            // Compute child tag set. _all/_untagged hold no tag dirs, so
+            // rmdir there is EPERM, like mkdir.
             let parent_tags = match state.inode_table.get(parent) {
+                Some(InodeEntry::SpecialDir(_)) => return Err(libc::EPERM.into()),
                 Some(InodeEntry::Dir(tags)) => tags.clone(),
                 _ => return Err(libc::ENOENT.into()),
             };
@@ -1639,8 +1641,9 @@ impl Filesystem for TagFs {
 
             let mut state = self.state.write().unwrap();
 
-            // Determine tags from parent
+            // Disallow inside _all or _untagged
             let tags = match state.inode_table.get(parent) {
+                Some(InodeEntry::SpecialDir(_)) => return Err(libc::EPERM.into()),
                 Some(InodeEntry::Dir(t)) => {
                     if parent == ROOT_INODE {
                         BTreeSet::new()
@@ -1648,8 +1651,6 @@ impl Filesystem for TagFs {
                         t.clone()
                     }
                 }
-                Some(InodeEntry::SpecialDir(SpecialKind::Untagged)) => BTreeSet::new(),
-                Some(InodeEntry::SpecialDir(SpecialKind::All)) => BTreeSet::new(),
                 _ => return Err(libc::ENOENT.into()),
             };
 
@@ -3182,6 +3183,84 @@ mod tests {
         assert!(root.join("new.txt").exists());
         assert!(state.files["new.txt"].tags.is_empty());
         assert!(state.get_untagged_files().contains("new.txt"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_in_all_dir_is_rejected() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let err = tagfs
+            .create(req(), ALL_INODE, OsStr::new("x.txt"), 0o644, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::EPERM));
+
+        // No file leaked into the source root, and state is untouched.
+        assert!(!root.join("x.txt").exists(), "file leaked into source root");
+        assert!(!tagfs.state.read().unwrap().files.contains_key("x.txt"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_in_untagged_dir_is_rejected() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let err = tagfs
+            .create(req(), UNTAGGED_INODE, OsStr::new("y.txt"), 0o644, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::EPERM));
+
+        // No file leaked into the source root, and state is untouched.
+        assert!(!root.join("y.txt").exists(), "file leaked into source root");
+        assert!(!tagfs.state.read().unwrap().files.contains_key("y.txt"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rmdir_in_all_dir_is_rejected() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let err = tagfs
+            .rmdir(req(), ALL_INODE, OsStr::new("music"))
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::EPERM));
+
+        // The "music" tag dir is untouched.
+        assert!(root.join("music").is_dir(), "music dir was removed");
+        assert!(tagfs
+            .state
+            .read()
+            .unwrap()
+            .tagdirs
+            .contains_key(&BTreeSet::from(["music".to_string()])));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rmdir_in_untagged_dir_is_rejected() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let err = tagfs
+            .rmdir(req(), UNTAGGED_INODE, OsStr::new("music"))
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::EPERM));
+
+        // The "music" tag dir is untouched.
+        assert!(root.join("music").is_dir(), "music dir was removed");
+        assert!(tagfs
+            .state
+            .read()
+            .unwrap()
+            .tagdirs
+            .contains_key(&BTreeSet::from(["music".to_string()])));
     }
 
     // --- Edge case & write operation tests ---
