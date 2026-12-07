@@ -557,6 +557,16 @@ impl FsState {
         if old_tag == new_tag {
             return Ok(());
         }
+
+        // Reject names that would collide with existing entries: the special
+        // directories `_all`/`_untagged` (EINVAL), or an existing file
+        // basename (EEXIST). A name that is already a tag is rejected below.
+        if !valid_tag_name(new_tag) {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        if self.files.contains_key(new_tag) {
+            return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+        }
         if self.by_tags.contains_key(new_tag) {
             return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
         }
@@ -2927,6 +2937,43 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
     }
 
+    // Renaming a tag to a special name collides with the special
+    // directories and must be rejected with EINVAL.
+    #[test]
+    fn rename_tag_to_special_name_is_rejected() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut state = make_physical_state(&root);
+
+        let err = state.rename_tag("rock", "_all", &root).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+
+        // Nothing should have changed: the "rock" tag and its files are intact.
+        assert!(state.by_tags.contains_key("rock"));
+        assert_eq!(
+            state.files["heavy.mp3"].tags,
+            BTreeSet::from(["music".to_string(), "rock".to_string()])
+        );
+        assert!(root.join("music/rock").exists());
+    }
+
+    // Renaming a tag to a name already used by a file basename must be
+    // rejected with EEXIST (the tag dir would collide with that file).
+    #[test]
+    fn rename_tag_to_file_basename_is_eexist() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut state = make_physical_state(&root);
+
+        // "song.mp3" is an existing file basename in the fixture.
+        let err = state.rename_tag("rock", "song.mp3", &root).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
+
+        // Nothing should have changed.
+        assert!(state.by_tags.contains_key("rock"));
+        assert!(!state.by_tags.contains_key("song.mp3"));
+    }
+
     #[test]
     fn rename_tag_noop_same_name() {
         let dir = tempdir().unwrap();
@@ -3261,6 +3308,38 @@ mod tests {
             .unwrap()
             .tagdirs
             .contains_key(&BTreeSet::from(["music".to_string()])));
+    }
+
+    // Renaming a tag to a special name collides with the special directories
+    // and must be rejected with EINVAL (reachable via `mv` on a real mount).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename_to_special_name_is_rejected() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+
+        let err = tagfs
+            .rename(
+                req(),
+                music_ino,
+                OsStr::new("rock"),
+                music_ino,
+                OsStr::new("_all"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::EINVAL));
+
+        // The "rock" tag is untouched; no physical dir was renamed.
+        assert!(root.join("music/rock").is_dir(), "rock dir was renamed");
+        assert!(tagfs.state.read().unwrap().by_tags.contains_key("rock"));
     }
 
     // --- Edge case & write operation tests ---
