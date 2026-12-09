@@ -59,8 +59,9 @@ fn parse_xattr_name(name: &str) -> XattrName<'_> {
     }
 }
 
-/// Whether a tag set through an xattr would be a usable directory name that
-/// does not collide with the special directories at the root.
+/// Whether a tag name (from an xattr, a tag rename, or `mkdir`) would be a
+/// usable directory name that does not collide with the special directories
+/// at the root.
 fn valid_tag_name(tag: &str) -> bool {
     !tag.is_empty()
         && !tag.contains('/')
@@ -1596,6 +1597,12 @@ impl Filesystem for TagFs {
         block_in_place(|| {
             let name_str = name.to_string_lossy().to_string();
             log::debug!("mkdir: parent={} name={:?}", parent, name_str);
+
+            // A tag with a special name would collide with the special
+            // directories at the root.
+            if !valid_tag_name(&name_str) {
+                return Err(libc::EINVAL.into());
+            }
 
             let mut state = self.state.write().unwrap();
 
@@ -3340,6 +3347,40 @@ mod tests {
         // The "rock" tag is untouched; no physical dir was renamed.
         assert!(root.join("music/rock").is_dir(), "rock dir was renamed");
         assert!(tagfs.state.read().unwrap().by_tags.contains_key("rock"));
+    }
+
+    // Creating a tag with a special name collides with the special
+    // directories at the root and must be rejected with EINVAL (reachable
+    // via `mkdir` on a real mount).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mkdir_to_special_name_is_rejected() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+
+        for special in ["_all", "_untagged"] {
+            let err = tagfs
+                .mkdir(req(), music_ino, OsStr::new(special), 0o755, 0)
+                .await
+                .unwrap_err();
+            assert_eq!(err, Errno::from(libc::EINVAL), "mkdir {special}");
+
+            // No tag registered and no physical dir created: a tag named
+            // "_all" would sort before "music" and escape to src/_all/music/.
+            let state = tagfs.state.read().unwrap();
+            assert!(!state
+                .tagdirs
+                .contains_key(&BTreeSet::from(["music".to_string(), special.to_string()])));
+            assert!(!state.by_tags.contains_key(special));
+            assert!(!root.join(special).exists(), "{special} dir was created");
+        }
     }
 
     // --- Edge case & write operation tests ---
