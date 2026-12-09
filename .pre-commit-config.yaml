@@ -1,0 +1,55 @@
+exclude: |
+  (?x)^(
+    tests/assets/.*
+  )$
+
+repos:
+  - repo: https://github.com/doublify/pre-commit-rust
+    rev: v1.0
+    hooks:
+      - id: fmt
+      - id: cargo-check
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: pretty-format-json
+        types:
+          - file
+        files: \.(json)$
+        args:
+          - "--autofix"
+          - "--no-sort-keys"
+          - "--no-ensure-ascii"
+      - id: check-case-conflict
+      - id: check-executables-have-shebangs
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-shebang-scripts-are-executable
+      - id: check-toml
+      - id: check-xml
+      - id: check-yaml
+      - id: end-of-file-fixer
+      - id: fix-byte-order-marker
+      - id: trailing-whitespace
+
+#  - repo: local
+#    hooks:
+#      - id: tests
+#        name: tests
+#        entry: ./tests.sh
+#        language: system
+#        pass_filenames: false
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.0
+    hooks:
+      - id: gitleaks
+
+  - repo: https://github.com/google/osv-scanner
+    rev: v2.3.6
+    hooks:
+      - id: osv-scanner
+        args:
+          - "-r"
+          - "."
