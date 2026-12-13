@@ -24,13 +24,13 @@ use futures_util::{Stream, StreamExt};
 /// tests below ask for `flavor = "multi_thread"`.
 use tokio::task::block_in_place;
 
-use crate::scanner::{FileEntry, ScanResult};
+use crate::scanner::{
+    is_reserved_name, FileEntry, ScanResult, SPECIAL_ALL_NAME, SPECIAL_UNTAGGED_NAME,
+};
 
 const ROOT_INODE: u64 = 1;
 const ALL_INODE: u64 = 2;
 const UNTAGGED_INODE: u64 = 3;
-const SPECIAL_ALL_NAME: &str = "_all";
-const SPECIAL_UNTAGGED_NAME: &str = "_untagged";
 const TTL: Duration = Duration::from_secs(1);
 
 /// One xattr per tag, with an empty value: `setfattr -n user.tag.rock` adds a
@@ -63,12 +63,7 @@ fn parse_xattr_name(name: &str) -> XattrName<'_> {
 /// usable directory name that does not collide with the special directories
 /// at the root.
 fn valid_tag_name(tag: &str) -> bool {
-    !tag.is_empty()
-        && !tag.contains('/')
-        && tag != "."
-        && tag != ".."
-        && tag != SPECIAL_ALL_NAME
-        && tag != SPECIAL_UNTAGGED_NAME
+    !tag.is_empty() && !tag.contains('/') && tag != "." && tag != ".." && !is_reserved_name(tag)
 }
 
 /// Answer an xattr read the way the kernel asks for it: size 0 is a probe
@@ -211,6 +206,10 @@ struct FsState {
 }
 
 impl FsState {
+    /// Tag sets arriving here are assumed to contain no reserved names
+    /// (_all/_untagged): scan_tree enforces that at mount time, and its
+    /// docs explain why the names are reserved. A future rescan pipeline
+    /// (inotify) must apply the same rule when reconciling new data.
     fn new(
         files: HashMap<String, FileEntry>,
         tagdirs: HashMap<BTreeSet<String>, HashSet<PathBuf>>,
@@ -1553,7 +1552,7 @@ impl Filesystem for TagFs {
             let mut state = self.state.write().unwrap();
 
             // Disallow on special dirs
-            if name_str == SPECIAL_ALL_NAME || name_str == SPECIAL_UNTAGGED_NAME {
+            if is_reserved_name(&name_str) {
                 return Err(libc::EPERM.into());
             }
 
@@ -2086,7 +2085,7 @@ mod tests {
     }
 
     fn scan_to_state(root: &std::path::Path) -> FsState {
-        let scan = crate::scanner::scan_tree(root, false);
+        let scan = crate::scanner::scan_tree(root, false).unwrap();
         FsState::new(scan.files, scan.tagdirs, scan.by_tags)
     }
 
@@ -2161,7 +2160,7 @@ mod tests {
             })
             .collect();
 
-        let scan = crate::scanner::scan_tree(dir.path(), false);
+        let scan = crate::scanner::scan_tree(dir.path(), false).unwrap();
         let fs = TagFs::new(dir.path().to_path_buf(), scan);
         let music_ino = fs
             .state
@@ -2189,7 +2188,7 @@ mod tests {
 
         let dir = tempdir().unwrap();
         write_test_layout(dir.path());
-        let scan = crate::scanner::scan_tree(dir.path(), false);
+        let scan = crate::scanner::scan_tree(dir.path(), false).unwrap();
         let fs = TagFs::new(dir.path().to_path_buf(), scan);
         let req = Request {
             unique: 0,
@@ -2229,7 +2228,7 @@ mod tests {
     async fn readdir_order_is_stable_across_calls() {
         let dir = tempdir().unwrap();
         write_test_layout(dir.path());
-        let scan = crate::scanner::scan_tree(dir.path(), false);
+        let scan = crate::scanner::scan_tree(dir.path(), false).unwrap();
         let fs = TagFs::new(dir.path().to_path_buf(), scan);
 
         let first = readdir_paged(&fs, ALL_INODE, 100).await;
@@ -4170,7 +4169,7 @@ mod tests {
 
     fn make_test_tagfs(root: &std::path::Path) -> TagFs {
         write_test_layout(root);
-        let scan = crate::scanner::scan_tree(root, false);
+        let scan = crate::scanner::scan_tree(root, false).unwrap();
         TagFs::new(root.to_path_buf(), scan)
     }
 

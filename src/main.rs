@@ -48,7 +48,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.show_hidden
     );
     log::info!("Scanning source directory: {:?}", source_dir);
-    let scan_result = scanner::scan_tree(&source_dir, args.show_hidden);
+    let scan_result = match scanner::scan_tree(&source_dir, args.show_hidden) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    };
     log::info!(
         "Found {} files, {} tag sets, {} unique tags",
         scan_result.files.len(),

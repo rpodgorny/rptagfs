@@ -36,6 +36,11 @@ layout:
 | `_all`      | Every file, as a flat list.               |
 | `_untagged` | Files that live at the source root (no tags). |
 
+Because the root lists every tag as a directory, a source directory named
+`_all` or `_untagged` at any depth would create a tag colliding with one of
+the special directories, so mounting such a source tree is refused with an
+error naming the offending directories — rename them first.
+
 ### Example
 
 Source directory — note that `rock` appears under both `music` and `photos`,

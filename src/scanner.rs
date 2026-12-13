@@ -1,6 +1,27 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
+
+/// Names the mount reserves for its special root directories; source
+/// directories carrying these names are rejected at mount time - see
+/// `scan_tree` for the rationale.
+pub(crate) const SPECIAL_ALL_NAME: &str = "_all";
+pub(crate) const SPECIAL_UNTAGGED_NAME: &str = "_untagged";
+
+/// The special-directory names above as the reserved-name set: source-tree
+/// directory names are checked against these (see is_reserved_name).
+const RESERVED_NAMES: [&str; 2] = [SPECIAL_ALL_NAME, SPECIAL_UNTAGGED_NAME];
+
+/// Whether `name` collides with a name the mount reserves for a special
+/// root directory.
+///
+/// The single membership test for [`RESERVED_NAMES`]: `check_reserved_dirs`
+/// uses it at scan time and tagfs's tag-name validation at runtime, so
+/// membership is decided in one place.
+pub(crate) fn is_reserved_name(name: &str) -> bool {
+    RESERVED_NAMES.contains(&name)
+}
 
 /// A file entry: physical relative path + tags derived from directory components.
 pub struct FileEntry {
@@ -202,7 +223,12 @@ fn scan_dir(
 }
 
 /// Scan the source directory tree and build tag-based data structures.
-pub fn scan_tree(root: &Path, show_hidden: bool) -> ScanResult {
+///
+/// Returns `Err` describing every offending directory when the tree holds
+/// directories named `_all` or `_untagged`: the mount reserves those names,
+/// and the root listing shows every tag, so a colliding tag would duplicate
+/// a special directory and shadow it with unreachable state.
+pub fn scan_tree(root: &Path, show_hidden: bool) -> io::Result<ScanResult> {
     let mut result = ScanResult {
         files: HashMap::new(),
         tagdirs: HashMap::new(),
@@ -215,7 +241,55 @@ pub fn scan_tree(root: &Path, show_hidden: bool) -> ScanResult {
         &mut result,
         &mut HashMap::new(),
     );
-    result
+    check_reserved_dirs(&result)?;
+    Ok(result)
+}
+
+/// Collect every source directory whose tag set contains a reserved name.
+///
+/// `tagdirs` keys are exactly the tag sets of real directories - `scan_dir`
+/// registers one per visited directory, empty ones included, and files
+/// register their parent's set - so a key holding a reserved name pinpoints
+/// the offending directory, and its value paths are the physical locations.
+/// Every depth is covered; see `scan_tree` for why the names are reserved.
+///
+/// Rejecting the mount is the blunt instrument. Gentler options, in
+/// order of how much they reinterpret user data:
+/// - warn + skip: files under src/_all/ would silently lose their directory
+///   tags (or vanish from the mount) - data misrepresented without consent;
+/// - display-escape the tag (_all -> _all_): the mount would show names that
+///   do not match the source, while user.xdg.tags still says _all;
+/// - --force: mount anyway into a structurally broken tree (duplicate root
+///   entries, shadowed lookup), which protects nothing.
+///
+/// Rejection keeps the failure loud and the data untouched.
+fn check_reserved_dirs(result: &ScanResult) -> io::Result<()> {
+    let mut violations: Vec<(&str, &Path)> = Vec::new();
+    for (tags, paths) in &result.tagdirs {
+        for tag in tags {
+            if is_reserved_name(tag) {
+                for path in paths {
+                    violations.push((tag.as_str(), path.as_path()));
+                }
+            }
+        }
+    }
+    if violations.is_empty() {
+        return Ok(());
+    }
+    violations.sort();
+    let listed: Vec<String> = violations
+        .iter()
+        .map(|(tag, path)| format!("\"{tag}\" (source: {})", path.display()))
+        .collect();
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "source tree contains reserved directory names ({}):\n  {} - rename or remove them and remount",
+            RESERVED_NAMES.join(", "),
+            listed.join(", ")
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -378,7 +452,7 @@ mod tests {
         create_file(root, "music/song.mp3");
         create_file(root, "photos/pic.jpg");
 
-        let result = scan_tree(root, false);
+        let result = scan_tree(root, false).unwrap();
 
         assert_eq!(result.files.len(), 2);
         assert!(result.files.contains_key("song.mp3"));
@@ -402,7 +476,7 @@ mod tests {
         create_file(root, "readme.txt");
         create_file(root, "notes.txt");
 
-        let result = scan_tree(root, false);
+        let result = scan_tree(root, false).unwrap();
 
         assert_eq!(result.files.len(), 2);
         assert!(result.files.contains_key("readme.txt"));
@@ -424,7 +498,7 @@ mod tests {
         let root = dir.path();
         create_file(root, "a/b/c/d/file.txt");
 
-        let result = scan_tree(root, false);
+        let result = scan_tree(root, false).unwrap();
 
         assert_eq!(result.files.len(), 1);
         assert!(result.files.contains_key("file.txt"));
@@ -457,7 +531,7 @@ mod tests {
         create_file(root, ".dir/secret");
         create_file(root, "visible.txt");
 
-        let result = scan_tree(root, false);
+        let result = scan_tree(root, false).unwrap();
 
         assert_eq!(result.files.len(), 1);
         assert!(result.files.contains_key("visible.txt"));
@@ -471,7 +545,7 @@ mod tests {
         create_file(root, ".dir/secret");
         create_file(root, "visible.txt");
 
-        let result = scan_tree(root, true);
+        let result = scan_tree(root, true).unwrap();
 
         assert!(result.files.len() >= 3);
         assert!(result.files.contains_key("visible.txt"));
@@ -482,7 +556,7 @@ mod tests {
     #[test]
     fn scan_empty_dir() {
         let dir = tempdir().unwrap();
-        let result = scan_tree(dir.path(), false);
+        let result = scan_tree(dir.path(), false).unwrap();
 
         assert!(result.files.is_empty());
         assert!(result.tagdirs.is_empty());
@@ -496,7 +570,7 @@ mod tests {
         create_file(root, "a.txt");
         create_file(root, "b.txt");
 
-        let result = scan_tree(root, false);
+        let result = scan_tree(root, false).unwrap();
 
         assert_eq!(result.files.len(), 2);
         assert!(result.by_tags.is_empty());
@@ -509,7 +583,7 @@ mod tests {
         create_file(root, "music/song.mp3");
         create_file(root, "photos/song.mp3");
 
-        let result = scan_tree(root, false);
+        let result = scan_tree(root, false).unwrap();
 
         assert_eq!(result.files.len(), 2);
         // One keeps original name, other gets .__1 suffix
@@ -525,7 +599,7 @@ mod tests {
         create_file(root, "valid.txt");
         unix_fs::symlink("/nonexistent/target", root.join("broken_link")).unwrap();
 
-        let result = scan_tree(root, false);
+        let result = scan_tree(root, false).unwrap();
 
         assert_eq!(result.files.len(), 1);
         assert!(result.files.contains_key("valid.txt"));
@@ -538,7 +612,7 @@ mod tests {
         create_file(root, "real.txt");
         unix_fs::symlink(root.join("real.txt"), root.join("link.txt")).unwrap();
 
-        let result = scan_tree(root, false);
+        let result = scan_tree(root, false).unwrap();
 
         assert_eq!(result.files.len(), 2);
         assert!(result.files.contains_key("real.txt"));
@@ -552,7 +626,7 @@ mod tests {
         create_file(root, "realdir/file.txt");
         unix_fs::symlink(root.join("realdir"), root.join("linkdir")).unwrap();
 
-        let result = scan_tree(root, false);
+        let result = scan_tree(root, false).unwrap();
 
         // linkdir is treated as a dir (metadata follows symlink) but not recursed
         // So we get file.txt from realdir, and linkdir as a tagdir
@@ -574,7 +648,7 @@ mod tests {
         let root = dir.path();
         create_file(root, "rock/rock/file.txt");
 
-        let result = scan_tree(root, false);
+        let result = scan_tree(root, false).unwrap();
 
         assert_eq!(result.files.len(), 1);
         assert!(result.files.contains_key("file.txt"));
@@ -599,7 +673,7 @@ mod tests {
         create_file(root, "b/file.txt");
         create_file(root, "c/file.txt");
 
-        let result = scan_tree(root, false);
+        let result = scan_tree(root, false).unwrap();
 
         assert_eq!(result.files.len(), 3);
         let keys: HashSet<String> = result.files.keys().cloned().collect();
@@ -625,7 +699,7 @@ mod tests {
             fs::write(d.join("same.txt"), format!("{i}")).unwrap();
         }
 
-        let result = scan_tree(dir.path(), false);
+        let result = scan_tree(dir.path(), false).unwrap();
 
         assert_eq!(result.files.len(), 50);
         let mut expected: BTreeSet<String> = (1..50).map(|i| format!("same.__{i}.txt")).collect();
@@ -646,7 +720,7 @@ mod tests {
         create_file(root, "b/file.txt");
         create_file(root, "c/file.__1.txt");
 
-        let result = scan_tree(root, false);
+        let result = scan_tree(root, false).unwrap();
 
         // All 3 files must be present with distinct keys
         assert_eq!(result.files.len(), 3);
@@ -669,7 +743,7 @@ mod tests {
         create_file(root, "file.txt");
         create_file(root, "tag1/file.txt");
 
-        let result = scan_tree(root, false);
+        let result = scan_tree(root, false).unwrap();
 
         assert_eq!(result.files.len(), 2);
         // One file has empty tags, the other has {"tag1"}
@@ -687,7 +761,7 @@ mod tests {
         create_file(root, "visible/normal.txt");
 
         // show_hidden=true: both files present
-        let result = scan_tree(root, true);
+        let result = scan_tree(root, true).unwrap();
         assert!(result.files.contains_key(".secret"));
         assert!(result.files.contains_key("normal.txt"));
         assert_eq!(
@@ -696,7 +770,7 @@ mod tests {
         );
 
         // show_hidden=false: only normal.txt
-        let result = scan_tree(root, false);
+        let result = scan_tree(root, false).unwrap();
         assert!(!result.files.contains_key(".secret"));
         assert!(result.files.contains_key("normal.txt"));
         assert_eq!(result.files.len(), 1);
@@ -748,7 +822,7 @@ mod tests {
         fs::create_dir_all(root.join("tag1/tag2")).unwrap();
         fs::create_dir_all(root.join("tag3")).unwrap();
 
-        let result = scan_tree(root, false);
+        let result = scan_tree(root, false).unwrap();
 
         assert!(result.files.is_empty());
         // tagdirs should be populated with the directory tag sets
@@ -761,5 +835,86 @@ mod tests {
         assert!(result
             .tagdirs
             .contains_key(&BTreeSet::from(["tag3".into()])));
+    }
+
+    // --- Reserved directory names ---
+
+    #[test]
+    fn reserved_dir_all_is_rejected() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        create_file(root, "_all/x.txt");
+
+        let Err(err) = scan_tree(root, false) else {
+            panic!("scan_tree should reject a tree containing _all/");
+        };
+        assert!(
+            err.to_string().contains("_all"),
+            "error should name the reserved name: {err}"
+        );
+        assert!(
+            err.to_string().contains("(source: _all)"),
+            "error should name the offending source path: {err}"
+        );
+    }
+
+    #[test]
+    fn empty_reserved_dir_is_rejected() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("_untagged")).unwrap();
+
+        let Err(err) = scan_tree(root, false) else {
+            panic!("an empty _untagged/ directory should still be rejected");
+        };
+        assert!(err.to_string().contains("_untagged"), "{err}");
+        assert!(err.to_string().contains("(source: _untagged)"), "{err}");
+    }
+
+    #[test]
+    fn nested_reserved_dir_is_rejected() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        create_file(root, "music/_all/x.txt");
+
+        let Err(err) = scan_tree(root, false) else {
+            panic!("a nested _all/ directory should still be rejected");
+        };
+        assert!(err.to_string().contains("_all"), "{err}");
+        assert!(
+            err.to_string().contains("(source: music/_all)"),
+            "error should name the nested source path: {err}"
+        );
+    }
+
+    #[test]
+    fn symlinked_reserved_dir_is_rejected() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        create_file(root, "real/inside.txt");
+        unix_fs::symlink(root.join("real"), root.join("_all")).unwrap();
+
+        let Err(err) = scan_tree(root, false) else {
+            panic!("a symlink named _all pointing at a directory should be rejected");
+        };
+        assert!(err.to_string().contains("_all"), "{err}");
+        assert!(err.to_string().contains("(source: _all)"), "{err}");
+    }
+
+    #[test]
+    fn all_violations_reported_together() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        create_file(root, "_all/x.txt");
+        create_file(root, "music/_untagged/y.txt");
+
+        let Err(err) = scan_tree(root, false) else {
+            panic!("expected rejection");
+        };
+        assert!(err.to_string().contains("(source: _all)"), "{err}");
+        assert!(
+            err.to_string().contains("(source: music/_untagged)"),
+            "{err}"
+        );
     }
 }
