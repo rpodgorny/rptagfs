@@ -57,7 +57,7 @@ tap_fail() {
 }
 
 # A known deviation: expected to fail, tagged with the tracker entry number
-# (#5, #17, #18). Reported but not counted against the run.
+# (#5, #18). Reported but not counted against the run.
 tap_todo() {
 	_inc n
 	_inc todo

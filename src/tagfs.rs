@@ -255,6 +255,18 @@ fn sorted_names(names: &HashSet<String>) -> Vec<&String> {
     v
 }
 
+/// What a name denotes under a parent directory - see
+/// [`FsState::denotation`].
+#[derive(Debug)]
+enum Denotation {
+    /// A file with this basename is visible under the parent.
+    File,
+    /// A tag dir with this name is visible under the parent, carrying the
+    /// tag set its inode will have. A visible file always wins the name,
+    /// so a tag dir never accompanies a file.
+    TagDir(BTreeSet<String>),
+}
+
 /// All mutable filesystem state, protected by a single RwLock.
 struct FsState {
     files: HashMap<String, FileEntry>,
@@ -356,6 +368,69 @@ impl FsState {
             }
         }
         result
+    }
+
+    /// True when a file with this basename is visible in a directory
+    /// carrying `tags`: the file must exist and carry every tag of the
+    /// directory. The bulk form of the same test is `get_matching_files`,
+    /// which readdir uses to plan the listing.
+    fn file_visible(&self, tags: &BTreeSet<String>, name: &str) -> bool {
+        self.files
+            .get(name)
+            .is_some_and(|fe| tags.is_subset(&fe.tags))
+    }
+
+    /// True when the tag `name` can still be navigated into from a
+    /// directory carrying `tags`. The empty tag set - the root - answers
+    /// straight from the index keys: `get_avail_tags` would clone every
+    /// known tag just to test one name.
+    fn tag_available(&self, tags: &BTreeSet<String>, name: &str) -> bool {
+        if tags.is_empty() {
+            return self.tag_index.contains_key(name);
+        }
+        self.get_avail_tags(tags).contains(name)
+    }
+
+    /// What `(parent, name)` denotes: a visible file, a visible tag dir
+    /// (with the child's tag set), or nothing. `lookup` and `rename`
+    /// resolve through this, the single source of truth for name
+    /// denotation, so the two cannot drift apart on what an address means -
+    /// the rules once lived as separate copies in each handler and did
+    /// drift: with a file and a tag sharing a basename, `rename` operated
+    /// on the object the user did not address.
+    ///
+    /// The rules:
+    /// - the root shows no files, only tag dirs (callers handle the
+    ///   special dir names before asking);
+    /// - a tag dir shows a file only when the file carries every tag of
+    ///   the dir, and a visible file wins its name over a same-named tag
+    ///   dir;
+    /// - special dirs denote files only: `_all` shows every file,
+    ///   `_untagged` only untagged ones; no tag dir is ever denoted there.
+    fn denotation(&self, parent: u64, name: &str) -> Option<Denotation> {
+        match self.inode_table.get(parent) {
+            Some(InodeEntry::Dir(tags)) => {
+                if parent != ROOT_INODE && self.file_visible(tags, name) {
+                    return Some(Denotation::File);
+                }
+                if !self.tag_available(tags, name) {
+                    return None;
+                }
+                let mut child_tags = tags.clone();
+                child_tags.insert(name.to_string());
+                Some(Denotation::TagDir(child_tags))
+            }
+            Some(InodeEntry::SpecialDir(SpecialKind::All)) => {
+                self.files.contains_key(name).then_some(Denotation::File)
+            }
+            Some(InodeEntry::SpecialDir(SpecialKind::Untagged)) => self
+                .files
+                .get(name)
+                .is_some_and(|fe| fe.tags.is_empty())
+                .then_some(Denotation::File),
+            // A file inode has no children to denote.
+            _ => None,
+        }
     }
 
     /// Return basenames of files with no tags.
@@ -840,8 +915,21 @@ impl TagFs {
                     }
                 }
 
+                // Non-root: the matching files decide which names are taken.
+                // A file visible here wins its name over a same-named tag
+                // dir - the bulk form of the rule FsState::denotation
+                // encodes for lookup and rename; the root never shows files.
+                let matching = if is_root {
+                    HashSet::new()
+                } else {
+                    state.get_matching_files(tags)
+                };
+
                 // Available tags as subdirectories (BTreeSet, already ordered).
                 for tag in &avail_tags {
+                    if matching.contains(tag) {
+                        continue;
+                    }
                     let mut child_tags = tags.clone();
                     child_tags.insert(tag.clone());
                     let child_ino = state.inode_table.get_or_alloc_dir(&child_tags);
@@ -853,13 +941,8 @@ impl TagFs {
                     });
                 }
 
-                // Non-root: also emit matching files. Tags win on a name clash.
                 if !is_root {
-                    let matching = state.get_matching_files(tags);
                     for basename in sorted_names(&matching) {
-                        if avail_tags.contains(basename) {
-                            continue;
-                        }
                         self.plan_file_entry(&mut entries, &mut pending, basename, state);
                     }
                 }
@@ -938,11 +1021,10 @@ impl TagFs {
     /// Synthetic directory attributes. `size` is the number of files visible
     /// in that directory, i.e. matching its whole tag path.
     ///
-    /// Known gap: readdir hides a file whose basename equals one of the
-    /// directory's available tags (tags win), but the count below still
-    /// includes it, so size can exceed the listed entries by the number of
-    /// such collisions. Filtering them here would cost a get_avail_tags call
-    /// per directory; not worth it until the collision actually bites.
+    /// `size` counts the files readdir lists: every matching file, including
+    /// one whose basename equals an available tag. A visible file wins the
+    /// name over the tag dir, so such a file is listed, not hidden, and the
+    /// count matches the listing.
     fn dir_attr(&self, ino: u64, state: &FsState) -> FileAttr {
         let size = match state.inode_table.get(ino) {
             Some(InodeEntry::Dir(tags)) => state.count_matching_files(tags),
@@ -1054,115 +1136,65 @@ impl Filesystem for TagFs {
             let name_str = name.to_string_lossy().to_string();
             let state = self.state.read().unwrap();
 
-            let parent_entry = state.inode_table.get(parent).cloned();
+            // At root, check for special directory names first.
+            if parent == ROOT_INODE {
+                if name_str == SPECIAL_ALL_NAME {
+                    let attr = self.dir_attr(ALL_INODE, &state);
+                    return Ok(ReplyEntry {
+                        ttl: TTL,
+                        attr,
+                        generation: 0,
+                    });
+                }
+                if name_str == SPECIAL_UNTAGGED_NAME {
+                    let attr = self.dir_attr(UNTAGGED_INODE, &state);
+                    return Ok(ReplyEntry {
+                        ttl: TTL,
+                        attr,
+                        generation: 0,
+                    });
+                }
+            }
 
-            match parent_entry {
-                Some(InodeEntry::Dir(ref parent_tags)) => {
-                    let is_root = parent == ROOT_INODE;
-
-                    // At root, check for special directory names first
-                    if is_root {
-                        if name_str == SPECIAL_ALL_NAME {
-                            let attr = self.dir_attr(ALL_INODE, &state);
-                            return Ok(ReplyEntry {
-                                ttl: TTL,
-                                attr,
-                                generation: 0,
-                            });
-                        }
-                        if name_str == SPECIAL_UNTAGGED_NAME {
-                            let attr = self.dir_attr(UNTAGGED_INODE, &state);
-                            return Ok(ReplyEntry {
-                                ttl: TTL,
-                                attr,
-                                generation: 0,
-                            });
-                        }
-                    }
-
-                    // Non-root: check matching files first (files take priority)
-                    if !is_root {
-                        if let Some(fe) = state.files.get(&name_str) {
-                            if parent_tags.is_subset(&fe.tags) {
-                                drop(state);
-                                let mut state = self.state.write().unwrap();
-                                let ino = state.inode_table.get_or_alloc_file(&name_str);
-                                let attr = self.file_attr(ino, &name_str, &state)?;
-                                log::debug!(
-                                    "lookup: parent={} name={:?} -> file inode {}",
-                                    parent,
-                                    name_str,
-                                    ino
-                                );
-                                return Ok(ReplyEntry {
-                                    ttl: TTL,
-                                    attr,
-                                    generation: 0,
-                                });
-                            }
-                        }
-                    }
-
-                    // Check if name is an available tag
-                    let avail_tags = state.get_avail_tags(parent_tags);
-                    if avail_tags.contains(&name_str) {
-                        let mut child_tags = parent_tags.clone();
-                        child_tags.insert(name_str.clone());
-                        drop(state);
-                        let mut state = self.state.write().unwrap();
-                        let ino = state.inode_table.get_or_alloc_dir(&child_tags);
-                        let attr = self.dir_attr(ino, &state);
-                        log::debug!(
-                            "lookup: parent={} name={:?} -> dir inode {}",
-                            parent,
-                            name_str,
-                            ino
-                        );
-                        return Ok(ReplyEntry {
-                            ttl: TTL,
-                            attr,
-                            generation: 0,
-                        });
-                    }
-
+            match state.denotation(parent, &name_str) {
+                Some(Denotation::File) => {
+                    drop(state);
+                    let mut state = self.state.write().unwrap();
+                    let ino = state.inode_table.get_or_alloc_file(&name_str);
+                    let attr = self.file_attr(ino, &name_str, &state)?;
+                    log::debug!(
+                        "lookup: parent={} name={:?} -> file inode {}",
+                        parent,
+                        name_str,
+                        ino
+                    );
+                    Ok(ReplyEntry {
+                        ttl: TTL,
+                        attr,
+                        generation: 0,
+                    })
+                }
+                Some(Denotation::TagDir(child_tags)) => {
+                    drop(state);
+                    let mut state = self.state.write().unwrap();
+                    let ino = state.inode_table.get_or_alloc_dir(&child_tags);
+                    let attr = self.dir_attr(ino, &state);
+                    log::debug!(
+                        "lookup: parent={} name={:?} -> dir inode {}",
+                        parent,
+                        name_str,
+                        ino
+                    );
+                    Ok(ReplyEntry {
+                        ttl: TTL,
+                        attr,
+                        generation: 0,
+                    })
+                }
+                None => {
                     log::debug!("lookup: parent={} name={:?} -> ENOENT", parent, name_str);
                     Err(libc::ENOENT.into())
                 }
-                Some(InodeEntry::SpecialDir(ref kind)) => {
-                    let found = match kind {
-                        SpecialKind::All => state.files.contains_key(&name_str),
-                        SpecialKind::Untagged => state
-                            .files
-                            .get(&name_str)
-                            .is_some_and(|e| e.tags.is_empty()),
-                    };
-
-                    if found {
-                        drop(state);
-                        let mut state = self.state.write().unwrap();
-                        let ino = state.inode_table.get_or_alloc_file(&name_str);
-                        let attr = self.file_attr(ino, &name_str, &state)?;
-                        log::debug!(
-                            "lookup: parent={} (special) name={:?} -> file inode {}",
-                            parent,
-                            name_str,
-                            ino
-                        );
-                        return Ok(ReplyEntry {
-                            ttl: TTL,
-                            attr,
-                            generation: 0,
-                        });
-                    }
-
-                    log::debug!(
-                        "lookup: parent={} (special) name={:?} -> ENOENT",
-                        parent,
-                        name_str
-                    );
-                    Err(libc::ENOENT.into())
-                }
-                _ => Err(libc::ENOENT.into()),
             }
         })
     }
@@ -1808,22 +1840,24 @@ impl Filesystem for TagFs {
 
             let mut state = self.state.write().unwrap();
 
-            // Resolve parent tag sets
-            let old_tags = match state.inode_table.get(parent) {
+            // The parent's tag set is where a retag starts: the parent's
+            // own tags for a tag dir, the file's actual tags under `_all`,
+            // empty under `_untagged`.
+            let old_tags = match state.inode_table.get(parent).cloned() {
                 Some(InodeEntry::Dir(tags)) => {
                     if parent == ROOT_INODE {
                         BTreeSet::new()
                     } else {
-                        tags.clone()
+                        tags
                     }
                 }
                 Some(InodeEntry::SpecialDir(SpecialKind::All)) => {
                     // Use the file's actual tags
-                    if let Some(fe) = state.files.get(&name_str) {
-                        fe.tags.clone()
-                    } else {
-                        BTreeSet::new()
-                    }
+                    state
+                        .files
+                        .get(&name_str)
+                        .map(|fe| fe.tags.clone())
+                        .unwrap_or_default()
                 }
                 Some(InodeEntry::SpecialDir(SpecialKind::Untagged)) => BTreeSet::new(),
                 _ => return Err(libc::ENOENT.into()),
@@ -1839,30 +1873,34 @@ impl Filesystem for TagFs {
                 }
                 Some(InodeEntry::SpecialDir(SpecialKind::All)) => {
                     // Use the file's actual tags
-                    if let Some(fe) = state.files.get(&name_str) {
-                        fe.tags.clone()
-                    } else {
-                        BTreeSet::new()
-                    }
+                    state
+                        .files
+                        .get(&name_str)
+                        .map(|fe| fe.tags.clone())
+                        .unwrap_or_default()
                 }
                 Some(InodeEntry::SpecialDir(SpecialKind::Untagged)) => BTreeSet::new(),
                 _ => return Err(libc::ENOENT.into()),
             };
 
-            // Check if name is a tag (directory rename = tag rename)
-            let is_tag =
-                state.by_tags.contains_key(&name_str) && !state.files.contains_key(&name_str);
-            if is_tag {
-                state
-                    .rename_tag(&name_str, &new_name_str, &self.root)
-                    .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))?;
-                return Ok(());
+            // What (parent, name) denotes decides tag rename vs file
+            // rename, and gates the file branch: a basename that exists
+            // somewhere is not enough - the parent must denote the file.
+            // Deciding from the global maps instead misdirects renames to
+            // objects the user did not address.
+            match state.denotation(parent, &name_str) {
+                Some(Denotation::TagDir(_)) => {
+                    // Tag rename: the name denotes a tag dir under this parent.
+                    state
+                        .rename_tag(&name_str, &new_name_str, &self.root)
+                        .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))?;
+                    return Ok(());
+                }
+                Some(Denotation::File) => {}
+                None => return Err(libc::ENOENT.into()),
             }
 
             // File rename/retag
-            if !state.files.contains_key(&name_str) {
-                return Err(libc::ENOENT.into());
-            }
 
             if name_str != new_name_str {
                 // Basename changed: rename file first
@@ -4389,6 +4427,437 @@ mod tests {
             Some(InodeEntry::File(bn)) => assert_eq!(bn, "track.mp3"),
             other => panic!("Expected File(\"track.mp3\"), got {:?}", other),
         }
+    }
+
+    // --- File/tag basename collisions ---
+    //
+    // A file's basename and a tag can share one name: the scanner allows a
+    // file named like a tag, and `touch` can create one wherever the name
+    // is not visible. What `(parent, name)` denotes must then agree across
+    // lookup, readdir and rename, and lookup is the reference: a file
+    // visible in the parent wins the name over a same-named tag dir, and
+    // the root never shows files. A rename decides from that, not from the
+    // global maps - otherwise `mv` of a tag can silently hit an unrelated
+    // file that happens to carry the same basename.
+
+    /// `mv /mnt/music /mnt/audio` with a file `photos/music` present must
+    /// rename the tag: the kernel resolved the root's "music" through
+    /// lookup to the tag dir, and the file is a different object the user
+    /// did not address.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tag_rename_ignores_same_named_file() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        // "music" is not visible under photos, so the kernel lets the file
+        // through; it collides with the tag name only in the global maps.
+        let photos_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["photos".to_string()]));
+        tagfs
+            .create(req(), photos_ino, OsStr::new("music"), 0o644, 0)
+            .await
+            .unwrap();
+
+        tagfs
+            .rename(
+                req(),
+                ROOT_INODE,
+                OsStr::new("music"),
+                ROOT_INODE,
+                OsStr::new("audio"),
+            )
+            .await
+            .unwrap();
+
+        {
+            let state = tagfs.state.read().unwrap();
+            // The tag moved, everywhere.
+            assert!(state.by_tags.contains_key("audio"));
+            assert!(!state.by_tags.contains_key("music"));
+            assert_eq!(
+                state.files["song.mp3"].tags,
+                BTreeSet::from(["audio".to_string()])
+            );
+            assert_eq!(
+                state.files["heavy.mp3"].tags,
+                BTreeSet::from(["audio".to_string(), "rock".to_string()])
+            );
+
+            // The same-named file is untouched.
+            assert_eq!(
+                state.files["music"].tags,
+                BTreeSet::from(["photos".to_string()])
+            );
+            assert_eq!(state.files["music"].ffn, PathBuf::from("photos/music"));
+        }
+        assert!(root.join("audio").is_dir());
+        assert!(!root.join("music").exists());
+        assert!(root.join("photos/music").is_file());
+
+        // The root listing reflects the rename.
+        let names: BTreeSet<String> = readdir_entries(&tagfs, ROOT_INODE)
+            .await
+            .iter()
+            .map(|e| e.name.to_string_lossy().to_string())
+            .collect();
+        assert!(names.contains("audio"));
+        assert!(!names.contains("music"));
+    }
+
+    /// The file side of the same collision: with `photos/music` present, a
+    /// rename of the file - the kernel resolved photos' "music" to it -
+    /// moves the file and leaves the same-named tag alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_rename_ignores_same_named_tag() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let photos_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["photos".to_string()]));
+        tagfs
+            .create(req(), photos_ino, OsStr::new("music"), 0o644, 0)
+            .await
+            .unwrap();
+
+        tagfs
+            .rename(
+                req(),
+                photos_ino,
+                OsStr::new("music"),
+                photos_ino,
+                OsStr::new("tune"),
+            )
+            .await
+            .unwrap();
+
+        let state = tagfs.state.read().unwrap();
+        assert!(state.files.contains_key("tune"));
+        assert!(!state.files.contains_key("music"));
+        assert_eq!(
+            state.files["tune"].tags,
+            BTreeSet::from(["photos".to_string()])
+        );
+        assert_eq!(state.files["tune"].ffn, PathBuf::from("photos/tune"));
+        // The tag of the same name is untouched.
+        assert!(state.by_tags.contains_key("music"));
+        assert!(!state.by_tags.contains_key("tune"));
+        assert!(root.join("photos/tune").is_file());
+        assert!(root.join("music").is_dir());
+    }
+
+    /// readdir, lookup and rename must denote the same object when a file
+    /// and a tag dir are both visible under one parent. A file carrying
+    /// {music, rock} is visible under /music, where "rock" is also an
+    /// available tag: lookup denotes the file, so the listing must show
+    /// the file - not the tag dir - and a rename of the name must move
+    /// the file, while the tag dir stays reachable through the root.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_wins_name_clash_under_tag_dir() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let photos_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["photos".to_string()]));
+        let music_rock_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string(), "rock".to_string()]));
+
+        // "rock" is not an available tag under photos, so the kernel lets
+        // the file through; retagging it into {music, rock} makes it
+        // visible under /music, where the tag dir {music, rock} lives too.
+        tagfs
+            .create(req(), photos_ino, OsStr::new("rock"), 0o644, 0)
+            .await
+            .unwrap();
+        tagfs
+            .rename(
+                req(),
+                photos_ino,
+                OsStr::new("rock"),
+                music_rock_ino,
+                OsStr::new("rock"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            tagfs.state.read().unwrap().files["rock"].tags,
+            BTreeSet::from(["music".to_string(), "rock".to_string()])
+        );
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+
+        // The listing denotes the file...
+        let entries = readdir_entries(&tagfs, music_ino).await;
+        let rock = entries
+            .iter()
+            .find(|e| e.name == "rock")
+            .expect("rock not listed");
+        assert_eq!(
+            rock.kind,
+            FileType::RegularFile,
+            "readdir shows a directory where lookup shows a file"
+        );
+        // ...and so does lookup: the same inode.
+        let reply = tagfs
+            .lookup(req(), music_ino, OsStr::new("rock"))
+            .await
+            .unwrap();
+        assert_eq!(reply.attr.ino, rock.inode);
+
+        // And the rename moves the file; the tag survives under its other
+        // view.
+        tagfs
+            .rename(
+                req(),
+                music_ino,
+                OsStr::new("rock"),
+                music_ino,
+                OsStr::new("stony"),
+            )
+            .await
+            .unwrap();
+        {
+            let state = tagfs.state.read().unwrap();
+            assert!(state.files.contains_key("stony"));
+            assert!(!state.files.contains_key("rock"));
+            assert!(state.by_tags["rock"].contains("heavy.mp3"));
+        }
+        assert!(root.join("music/rock/stony").is_file());
+
+        let names: BTreeSet<String> = readdir_entries(&tagfs, ROOT_INODE)
+            .await
+            .iter()
+            .map(|e| e.name.to_string_lossy().to_string())
+            .collect();
+        assert!(names.contains("rock"), "the tag dir vanished from the root");
+    }
+
+    /// Special dirs denote files only: a rename of a tag name from `_all`
+    /// does not denote the tag dir, so it is ENOENT and the tag is
+    /// untouched. The kernel never lists tag names under `_all`, so only a
+    /// raw client can reach this, but the handler must not rename what the
+    /// parent does not denote.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tag_rename_from_special_dir_is_enoent() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let err = tagfs
+            .rename(
+                req(),
+                ALL_INODE,
+                OsStr::new("music"),
+                ALL_INODE,
+                OsStr::new("audio"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::ENOENT));
+
+        let state = tagfs.state.read().unwrap();
+        assert!(state.by_tags.contains_key("music"));
+        assert!(!state.by_tags.contains_key("audio"));
+        assert!(root.join("music").is_dir());
+    }
+
+    /// The root shows no files, so a file basename there denotes nothing:
+    /// renaming "pic.jpg" from the root is ENOENT even though a file with
+    /// that basename exists elsewhere. Deciding from the global map would
+    /// silently rename photos/pic.jpg, which the user never addressed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_rename_from_root_is_enoent() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let err = tagfs
+            .rename(
+                req(),
+                ROOT_INODE,
+                OsStr::new("pic.jpg"),
+                ROOT_INODE,
+                OsStr::new("picture.jpg"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::ENOENT));
+
+        let state = tagfs.state.read().unwrap();
+        assert_eq!(
+            state.files["pic.jpg"].tags,
+            BTreeSet::from(["photos".to_string()])
+        );
+        assert_eq!(state.files["pic.jpg"].ffn, PathBuf::from("photos/pic.jpg"));
+        assert!(!state.files.contains_key("picture.jpg"));
+        assert!(root.join("photos/pic.jpg").is_file());
+    }
+
+    /// The same rule under a tag dir: "pic.jpg" carries {photos}, so the
+    /// {music} dir does not show it - lookup says ENOENT - and a rename of
+    /// the name must not touch it. Only a stale dentry or a raw client gets
+    /// the kernel here, but the handler must not rename what the parent
+    /// does not denote.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_rename_under_parent_that_does_not_show_it_is_enoent() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+
+        let err = tagfs
+            .rename(
+                req(),
+                music_ino,
+                OsStr::new("pic.jpg"),
+                music_ino,
+                OsStr::new("picture.jpg"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::ENOENT));
+
+        let state = tagfs.state.read().unwrap();
+        assert!(state.files.contains_key("pic.jpg"));
+        assert!(!state.files.contains_key("picture.jpg"));
+        assert_eq!(
+            state.files["pic.jpg"].tags,
+            BTreeSet::from(["photos".to_string()])
+        );
+        assert_eq!(state.files["pic.jpg"].ffn, PathBuf::from("photos/pic.jpg"));
+        assert!(root.join("photos/pic.jpg").is_file());
+    }
+
+    /// `_untagged` shows untagged files only, so a tagged file is not
+    /// denoted there and renaming it is ENOENT - while an untagged file is
+    /// denoted, and its rename goes through.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tagged_file_rename_from_untagged_dir_is_enoent() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        // "song.mp3" carries {music}: not denoted under _untagged.
+        let err = tagfs
+            .rename(
+                req(),
+                UNTAGGED_INODE,
+                OsStr::new("song.mp3"),
+                UNTAGGED_INODE,
+                OsStr::new("tune.mp3"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::ENOENT));
+
+        // "readme.txt" is untagged: denoted, so the rename goes through.
+        tagfs
+            .rename(
+                req(),
+                UNTAGGED_INODE,
+                OsStr::new("readme.txt"),
+                UNTAGGED_INODE,
+                OsStr::new("notes.txt"),
+            )
+            .await
+            .unwrap();
+
+        let state = tagfs.state.read().unwrap();
+        assert!(state.files.contains_key("song.mp3"));
+        assert!(!state.files.contains_key("tune.mp3"));
+        assert!(state.files.contains_key("notes.txt"));
+        assert_eq!(
+            state.files["song.mp3"].tags,
+            BTreeSet::from(["music".to_string()])
+        );
+        assert!(state.files["notes.txt"].tags.is_empty());
+        assert!(root.join("notes.txt").is_file());
+    }
+
+    /// The non-root half of the collision rule: under /music the name
+    /// "rock" denotes the tag dir even though a file named "rock" exists
+    /// elsewhere (tagged {photos}, not visible under {music}). The rename
+    /// takes the tag branch and leaves the file alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tag_rename_under_tag_dir_ignores_unrelated_same_named_file() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        // "rock" is not visible under photos, so the kernel lets the file
+        // through; it collides with the tag name only in the global maps.
+        let photos_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["photos".to_string()]));
+        tagfs
+            .create(req(), photos_ino, OsStr::new("rock"), 0o644, 0)
+            .await
+            .unwrap();
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+        tagfs
+            .rename(
+                req(),
+                music_ino,
+                OsStr::new("rock"),
+                music_ino,
+                OsStr::new("pop"),
+            )
+            .await
+            .unwrap();
+
+        let state = tagfs.state.read().unwrap();
+        // The tag moved, everywhere; the same-named file is untouched.
+        assert!(state.by_tags.contains_key("pop"));
+        assert!(!state.by_tags.contains_key("rock"));
+        assert_eq!(
+            state.files["heavy.mp3"].tags,
+            BTreeSet::from(["music".to_string(), "pop".to_string()])
+        );
+        assert_eq!(
+            state.files["rock"].tags,
+            BTreeSet::from(["photos".to_string()])
+        );
+        assert_eq!(state.files["rock"].ffn, PathBuf::from("photos/rock"));
+        assert!(root.join("music/pop/heavy.mp3").is_file());
+        assert!(root.join("photos/rock").is_file());
     }
 
     #[test]
