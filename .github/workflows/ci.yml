@@ -11,7 +11,7 @@ env:
 
 jobs:
   check:
-    name: fmt / clippy / test / audit
+    name: fmt / clippy / test / e2e / audit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +34,9 @@ jobs:
 
       - name: Tests
         run: cargo test
-
+      - name: E2E tests
+        run: |
+          cargo build
+          ./e2e-tests/run.sh
       - name: Security audit
         run: cargo audit
