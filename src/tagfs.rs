@@ -433,6 +433,34 @@ impl FsState {
         }
     }
 
+    /// The tag set a parent contributes to a retag of the file `name`:
+    /// the directory's own tags, the file's actual tags under `_all`,
+    /// none under `_untagged` or at the root. `rename` asks for both
+    /// endpoints of a move: the source gives the starting set, the
+    /// destination the target. Anything that is not a directory - a
+    /// file inode, an unknown inode - is ENOENT.
+    ///
+    /// Only `rename` uses this. `create`, `rmdir` and `mkdir` compute
+    /// the parent's tags inline on purpose: inside a special dir those
+    /// operations refuse with EPERM instead of resolving a baseline,
+    /// so folding them in here would change their error semantics.
+    fn retag_baseline(&self, parent: u64, name: &str) -> Result<BTreeSet<String>, Errno> {
+        match self.inode_table.get(parent) {
+            Some(InodeEntry::Dir(tags)) if parent != ROOT_INODE => Ok(tags.clone()),
+            Some(InodeEntry::Dir(_)) => Ok(BTreeSet::new()),
+            // Special dirs hold no tags of their own, so under `_all`
+            // the retag baseline is the file's actual tags.
+            Some(InodeEntry::SpecialDir(SpecialKind::All)) => Ok(self
+                .files
+                .get(name)
+                .map(|fe| fe.tags.clone())
+                .unwrap_or_default()),
+            Some(InodeEntry::SpecialDir(SpecialKind::Untagged)) => Ok(BTreeSet::new()),
+            // A file inode parents nothing.
+            _ => Err(Errno::from(libc::ENOENT)),
+        }
+    }
+
     /// Return basenames of files with no tags.
     fn get_untagged_files(&self) -> HashSet<String> {
         self.files
@@ -1653,7 +1681,9 @@ impl Filesystem for TagFs {
             }
 
             // Compute child tag set. _all/_untagged hold no tag dirs, so
-            // rmdir there is EPERM, like mkdir.
+            // rmdir there is EPERM, like mkdir. Deliberately not
+            // FsState::retag_baseline: special dirs refuse with EPERM
+            // here, not resolve a baseline.
             let parent_tags = match state.inode_table.get(parent) {
                 Some(InodeEntry::SpecialDir(_)) => return Err(libc::EPERM.into()),
                 Some(InodeEntry::Dir(tags)) => tags.clone(),
@@ -1708,7 +1738,10 @@ impl Filesystem for TagFs {
                 _ => return Err(libc::ENOENT.into()),
             }
 
-            // Compute child tag set
+            // Compute child tag set. Deliberately not
+            // FsState::retag_baseline: the guard above refuses special
+            // dirs with EPERM; the helper would resolve a baseline
+            // there instead.
             let parent_tags = match state.inode_table.get(parent) {
                 Some(InodeEntry::Dir(tags)) => tags.clone(),
                 _ => return Err(libc::ENOENT.into()),
@@ -1753,7 +1786,9 @@ impl Filesystem for TagFs {
 
             let mut state = self.state.write().unwrap();
 
-            // Disallow inside _all or _untagged
+            // Disallow inside _all or _untagged. Deliberately not
+            // FsState::retag_baseline: special dirs refuse with EPERM
+            // here, not resolve a baseline.
             let tags = match state.inode_table.get(parent) {
                 Some(InodeEntry::SpecialDir(_)) => return Err(libc::EPERM.into()),
                 Some(InodeEntry::Dir(t)) => {
@@ -1840,48 +1875,13 @@ impl Filesystem for TagFs {
 
             let mut state = self.state.write().unwrap();
 
-            // The parent's tag set is where a retag starts: the parent's
-            // own tags for a tag dir, the file's actual tags under `_all`,
-            // empty under `_untagged`.
-            let old_tags = match state.inode_table.get(parent).cloned() {
-                Some(InodeEntry::Dir(tags)) => {
-                    if parent == ROOT_INODE {
-                        BTreeSet::new()
-                    } else {
-                        tags
-                    }
-                }
-                Some(InodeEntry::SpecialDir(SpecialKind::All)) => {
-                    // Use the file's actual tags
-                    state
-                        .files
-                        .get(&name_str)
-                        .map(|fe| fe.tags.clone())
-                        .unwrap_or_default()
-                }
-                Some(InodeEntry::SpecialDir(SpecialKind::Untagged)) => BTreeSet::new(),
-                _ => return Err(libc::ENOENT.into()),
-            };
-
-            let new_tags = match state.inode_table.get(new_parent) {
-                Some(InodeEntry::Dir(tags)) => {
-                    if new_parent == ROOT_INODE {
-                        BTreeSet::new()
-                    } else {
-                        tags.clone()
-                    }
-                }
-                Some(InodeEntry::SpecialDir(SpecialKind::All)) => {
-                    // Use the file's actual tags
-                    state
-                        .files
-                        .get(&name_str)
-                        .map(|fe| fe.tags.clone())
-                        .unwrap_or_default()
-                }
-                Some(InodeEntry::SpecialDir(SpecialKind::Untagged)) => BTreeSet::new(),
-                _ => return Err(libc::ENOENT.into()),
-            };
+            // A retag moves the file from the source parent's tag set to
+            // the destination's. Both endpoints address the file by
+            // `name_str`, not `new_name_str`: the target set is read
+            // before the physical rename, when the file is still under
+            // its source name.
+            let old_tags = state.retag_baseline(parent, &name_str)?;
+            let new_tags = state.retag_baseline(new_parent, &name_str)?;
 
             // What (parent, name) denotes decides tag rename vs file
             // rename, and gates the file branch: a basename that exists

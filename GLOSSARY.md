@@ -37,6 +37,13 @@ tag → the tag sets that contain it. Doubles as the list of tags that exist,
 which is what the root lists.
 _Avoid_: tag map, index
 
+**denotation**:
+What `(parent, name)` resolves to: a tag dir, a file, or nothing. Lookup,
+rename and the listing all follow one rule: the root denotes no files, a
+visible file wins its name over a same-named tag dir, and special dirs
+denote files only.
+_Avoid_: resolution, visibility
+
 **orphan dir inode**:
 A directory inode whose tag set has no physical directory anywhere —
 allocated when a tag that exists only inside a larger tag set is looked up at
