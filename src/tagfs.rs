@@ -84,7 +84,7 @@ enum SpecialKind {
     Untagged,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum InodeEntry {
     /// Virtual directory identified by its tag set
     Dir(BTreeSet<String>),
@@ -164,6 +164,72 @@ impl InodeTable {
         if let Some(ino) = self.dir_to_inode.remove(tags) {
             self.inodes.remove(&ino);
             log::debug!("Removed dir inode {} for tags {:?}", ino, tags);
+        }
+    }
+
+    /// Move a file's inode number to a new basename, keeping the number.
+    ///
+    /// Does nothing when `old_bn` was never looked up: the table grows
+    /// lazily and no op needs the entry to exist beforehand.
+    fn rename_file(&mut self, old_bn: &str, new_bn: &str) {
+        let Some(ino) = self.file_to_inode.remove(old_bn) else {
+            return;
+        };
+        debug_assert!(
+            !self.file_to_inode.contains_key(new_bn),
+            "rename target basename {:?} already has an inode",
+            new_bn
+        );
+        self.file_to_inode.insert(new_bn.to_string(), ino);
+        self.inodes
+            .insert(ino, InodeEntry::File(new_bn.to_string()));
+        log::debug!(
+            "Renamed file inode {} from {:?} to {:?}",
+            ino,
+            old_bn,
+            new_bn
+        );
+    }
+
+    /// Re-key every directory inode whose tag set contains `old_tag`,
+    /// replacing the tag with `new_tag` and keeping the numbers.
+    ///
+    /// Orphan keys are included: a root lookup can allocate a tag set that
+    /// only exists inside a larger one (`{rock}` when only `{music, rock}`
+    /// does). Left behind, such an orphan key hands its number to a
+    /// different tag on a later rename; see
+    /// docs/adr/0001-rename-moves-inode-numbers.md.
+    ///
+    /// Collision-free under the invariant that every tag in a
+    /// `dir_to_inode` key also has a `by_tags` entry: `rename_tag` rejects
+    /// `new_tag` when `by_tags` has it, so no key can contain `new_tag`,
+    /// and distinct old keys map to distinct new keys.
+    fn rename_tag(&mut self, old_tag: &str, new_tag: &str) {
+        // Collect first: re-keying while iterating would mutate the map.
+        // A move's target key can never be another move's source key
+        // (targets contain new_tag, sources contain old_tag, and the two
+        // differ), so applying the moves in any order cannot interfere.
+        let moves: Vec<(BTreeSet<String>, BTreeSet<String>, u64)> = self
+            .dir_to_inode
+            .iter()
+            .filter(|(tags, _)| tags.contains(old_tag))
+            .map(|(tags, &ino)| {
+                let mut new_key = tags.clone();
+                new_key.remove(old_tag);
+                new_key.insert(new_tag.to_string());
+                (tags.clone(), new_key, ino)
+            })
+            .collect();
+        for (old_key, new_key, ino) in moves {
+            debug_assert!(
+                !self.dir_to_inode.contains_key(&new_key),
+                "rename target tag set {:?} already has an inode",
+                new_key
+            );
+            self.dir_to_inode.remove(&old_key);
+            self.dir_to_inode.insert(new_key.clone(), ino);
+            log::debug!("Re-keyed dir inode {} to tags {:?}", ino, new_key);
+            self.inodes.insert(ino, InodeEntry::Dir(new_key));
         }
     }
 }
@@ -441,9 +507,11 @@ impl FsState {
             }
         }
 
-        // Update inode_table
-        self.inode_table.remove_file(old_bn);
-        self.inode_table.get_or_alloc_file(new_bn);
+        // Move the inode number to the new basename so references the
+        // kernel still holds (cached dentries, open fds, dir snapshots)
+        // keep resolving. A file that was never looked up gets no inode;
+        // the next lookup allocates one.
+        self.inode_table.rename_file(old_bn, new_bn);
 
         log::debug!(
             "tag change: {} renamed to {} [{}]",
@@ -624,14 +692,6 @@ impl FsState {
                     .iter()
                     .map(|p| Self::replace_tag_in_path(p, old_tag, new_tag))
                     .collect();
-                // Remove old dir inode, allocate new one
-                let old_key_for_inode: BTreeSet<String> = {
-                    let mut k = tag_set.clone();
-                    k.remove(new_tag);
-                    k.insert(old_tag.to_string());
-                    k
-                };
-                self.inode_table.remove_dir(&old_key_for_inode);
                 self.tagdirs.entry(tag_set).or_default().extend(new_paths);
             } else {
                 self.tagdirs.entry(tag_set).or_default().extend(paths);
@@ -640,6 +700,10 @@ impl FsState {
 
         // tagdirs was rebuilt wholesale above, so redo the index from it.
         self.rebuild_tag_index();
+
+        // Move the dir inode numbers to the new tag set, orphan keys
+        // included (InodeTable::rename_tag documents why).
+        self.inode_table.rename_tag(old_tag, new_tag);
 
         // Update by_tags
         let file_set = self.by_tags.remove(old_tag).unwrap_or_default();
@@ -2070,6 +2134,59 @@ mod tests {
         tbl.remove_dir(&tags);
         assert!(tbl.get(ino).is_none());
         assert!(!tbl.dir_to_inode.contains_key(&tags));
+    }
+
+    #[test]
+    fn inode_table_rename_file_moves_number() {
+        let mut tbl = InodeTable::new();
+        let ino = tbl.get_or_alloc_file("f.txt");
+        tbl.rename_file("f.txt", "g.txt");
+        assert_eq!(*tbl.file_to_inode.get("g.txt").unwrap(), ino);
+        assert!(!tbl.file_to_inode.contains_key("f.txt"));
+        match tbl.get(ino) {
+            Some(InodeEntry::File(bn)) => assert_eq!(bn, "g.txt"),
+            other => panic!("Expected File(\"g.txt\"), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn inode_table_rename_file_unallocated_is_noop() {
+        let mut tbl = InodeTable::new();
+        let next = tbl.next_inode;
+        tbl.rename_file("never.txt", "other.txt");
+        assert_eq!(tbl.next_inode, next);
+        assert!(!tbl.file_to_inode.contains_key("other.txt"));
+    }
+
+    #[test]
+    fn inode_table_rename_tag_rekeys_every_key() {
+        let mut tbl = InodeTable::new();
+        let real = BTreeSet::from(["a".to_string(), "b".to_string()]);
+        let orphan = BTreeSet::from(["a".to_string()]);
+        let ino_real = tbl.get_or_alloc_dir(&real);
+        let ino_orphan = tbl.get_or_alloc_dir(&orphan);
+        let next = tbl.next_inode;
+
+        tbl.rename_tag("a", "c");
+
+        let new_real = BTreeSet::from(["b".to_string(), "c".to_string()]);
+        let new_orphan = BTreeSet::from(["c".to_string()]);
+        assert_eq!(tbl.dir_to_inode.get(&new_real), Some(&ino_real));
+        assert_eq!(tbl.dir_to_inode.get(&new_orphan), Some(&ino_orphan));
+        assert!(!tbl.dir_to_inode.contains_key(&real));
+        assert!(!tbl.dir_to_inode.contains_key(&orphan));
+        // The re-key allocates nothing.
+        assert_eq!(tbl.next_inode, next);
+    }
+
+    #[test]
+    fn inode_table_rename_tag_noop_when_nothing_allocated() {
+        let mut tbl = InodeTable::new();
+        let next = tbl.next_inode;
+        let before = tbl.dir_to_inode.clone();
+        tbl.rename_tag("a", "c");
+        assert_eq!(tbl.next_inode, next);
+        assert_eq!(tbl.dir_to_inode, before);
     }
 
     // --- Helper to build a test FsState ---
@@ -4116,21 +4233,162 @@ mod tests {
         let root = dir.path().to_path_buf();
         let mut state = make_physical_state(&root);
 
-        let old_ino = state.inode_table.get_or_alloc_file("song.mp3");
+        let ino = state.inode_table.get_or_alloc_file("song.mp3");
         state.rename_file("song.mp3", "track.mp3", &root).unwrap();
 
-        // Old inode gone
-        assert!(state.inode_table.get(old_ino).is_none());
+        // The number survives the rename, keyed by the new basename with
+        // the payload updated — stale kernel references keep resolving.
+        assert_eq!(
+            *state.inode_table.file_to_inode.get("track.mp3").unwrap(),
+            ino
+        );
+        match state.inode_table.get(ino) {
+            Some(InodeEntry::File(bn)) => assert_eq!(bn, "track.mp3"),
+            other => panic!("Expected File(\"track.mp3\"), got {:?}", other),
+        }
         assert!(!state.inode_table.file_to_inode.contains_key("song.mp3"));
 
-        // New inode allocated for track.mp3
-        let new_ino = *state.inode_table.file_to_inode.get("track.mp3").unwrap();
-        assert!(state.inode_table.get(new_ino).is_some());
-
-        // Re-allocating "song.mp3" gives a fresh, different inode
+        // Re-allocating the old name gives a fresh, different inode:
+        // numbers are never reused.
         let fresh_ino = state.inode_table.get_or_alloc_file("song.mp3");
-        assert_ne!(fresh_ino, old_ino);
-        assert_ne!(fresh_ino, new_ino);
+        assert_ne!(fresh_ino, ino);
+    }
+
+    #[test]
+    fn rename_file_unallocated_source_allocates_nothing() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut state = make_physical_state(&root);
+
+        // song.mp3 was never looked up: no inode exists for it.
+        let next = state.inode_table.next_inode;
+        state.rename_file("song.mp3", "track.mp3", &root).unwrap();
+
+        assert_eq!(state.inode_table.next_inode, next);
+        assert!(!state.inode_table.file_to_inode.contains_key("track.mp3"));
+        // The rename itself happened.
+        assert!(state.files.contains_key("track.mp3"));
+        assert!(!state.files.contains_key("song.mp3"));
+    }
+
+    #[test]
+    fn rename_tag_preserves_dir_inode() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut state = make_physical_state(&root);
+
+        // Simulates the kernel resolving /music/rock before the rename.
+        let music_rock = BTreeSet::from(["music".to_string(), "rock".to_string()]);
+        let ino = state.inode_table.get_or_alloc_dir(&music_rock);
+
+        state.rename_tag("rock", "alternative", &root).unwrap();
+
+        // The number moved to the new tag set, payload updated.
+        let music_alt = BTreeSet::from(["music".to_string(), "alternative".to_string()]);
+        assert_eq!(state.inode_table.dir_to_inode.get(&music_alt), Some(&ino));
+        match state.inode_table.get(ino) {
+            Some(InodeEntry::Dir(t)) => assert_eq!(t, &music_alt),
+            other => panic!("Expected Dir({{music,alternative}}), got {:?}", other),
+        }
+        assert!(!state.inode_table.dir_to_inode.contains_key(&music_rock));
+    }
+
+    #[test]
+    fn rename_tag_rekeys_orphan_dir_inode() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut state = make_physical_state(&root);
+
+        // A root lookup of "rock" — a tag that exists only under music/ —
+        // allocates {rock} even though it is not a tagdirs key.
+        let rock = BTreeSet::from(["rock".to_string()]);
+        assert!(!state.tagdirs.contains_key(&rock));
+        let ino = state.inode_table.get_or_alloc_dir(&rock);
+
+        state.rename_tag("rock", "pop", &root).unwrap();
+
+        // The orphan follows the tag: {pop} keeps the number.
+        let pop = BTreeSet::from(["pop".to_string()]);
+        assert_eq!(state.inode_table.dir_to_inode.get(&pop), Some(&ino));
+        match state.inode_table.get(ino) {
+            Some(InodeEntry::Dir(t)) => assert_eq!(t, &pop),
+            other => panic!("Expected Dir({{pop}}), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn rename_onto_old_tag_name_does_not_reuse_orphan_number() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut state = make_physical_state(&root);
+
+        // The scenario from ADR 0001: an orphan {rock} number must never be
+        // handed to a later, different rock tag.
+        let rock = BTreeSet::from(["rock".to_string()]);
+        let orphan_ino = state.inode_table.get_or_alloc_dir(&rock);
+        let music_rock = BTreeSet::from(["music".to_string(), "rock".to_string()]);
+        let music_ino = state.inode_table.get_or_alloc_dir(&music_rock);
+        let photos = BTreeSet::from(["photos".to_string()]);
+        let photos_ino = state.inode_table.get_or_alloc_dir(&photos);
+
+        state.rename_tag("rock", "pop", &root).unwrap();
+        state.rename_tag("photos", "rock", &root).unwrap();
+
+        // The new {rock} carries photos' old number, not the orphan's.
+        assert_eq!(state.inode_table.dir_to_inode.get(&rock), Some(&photos_ino));
+        // The orphan's number now belongs to {pop}, and {music,rock} to
+        // {music,pop}.
+        let pop = BTreeSet::from(["pop".to_string()]);
+        assert_eq!(state.inode_table.dir_to_inode.get(&pop), Some(&orphan_ino));
+        let music_pop = BTreeSet::from(["music".to_string(), "pop".to_string()]);
+        assert_eq!(
+            state.inode_table.dir_to_inode.get(&music_pop),
+            Some(&music_ino)
+        );
+
+        // No two inode numbers share a payload.
+        let payloads: Vec<&InodeEntry> = state.inode_table.inodes.values().collect();
+        for (i, a) in payloads.iter().enumerate() {
+            for b in &payloads[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename_then_getattr_old_inode_succeeds() {
+        let dir = tempdir().unwrap();
+        let tagfs = make_test_tagfs(dir.path());
+
+        // The kernel resolves the path before renaming, so the file has an
+        // inode by the time rename arrives.
+        let ino = file_ino(&tagfs, "song.mp3");
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+
+        tagfs
+            .rename(
+                req(),
+                music_ino,
+                OsStr::new("song.mp3"),
+                music_ino,
+                OsStr::new("track.mp3"),
+            )
+            .await
+            .unwrap();
+
+        // GETATTR on the old number resolves to the renamed file.
+        tagfs.getattr(req(), ino, None, 0).await.unwrap();
+
+        let state = tagfs.state.read().unwrap();
+        match state.inode_table.get(ino) {
+            Some(InodeEntry::File(bn)) => assert_eq!(bn, "track.mp3"),
+            other => panic!("Expected File(\"track.mp3\"), got {:?}", other),
+        }
     }
 
     #[test]
