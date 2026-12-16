@@ -392,9 +392,9 @@ impl FsState {
     }
 
     /// What `(parent, name)` denotes: a visible file, a visible tag dir
-    /// (with the child's tag set), or nothing. `lookup` and `rename`
-    /// resolve through this, the single source of truth for name
-    /// denotation, so the two cannot drift apart on what an address means -
+    /// (with the child's tag set), or nothing. `lookup`, `rename` and
+    /// `unlink` resolve through this, the single source of truth for name
+    /// denotation, so they cannot drift apart on what an address means -
     /// the rules once lived as separate copies in each handler and did
     /// drift: with a file and a tag sharing a basename, `rename` operated
     /// on the object the user did not address.
