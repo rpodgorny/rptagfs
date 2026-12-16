@@ -2,7 +2,15 @@ run *args:
   cargo run --release -- {{args}}
 
 test:
+  cargo test
+
+nextest:
   cargo nextest run
+
+check:
+  cargo fmt --check
+  cargo clippy --all-targets -- -D warnings
+  @just test
 
 fmt:
   cargo fmt

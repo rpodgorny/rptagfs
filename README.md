@@ -208,9 +208,12 @@ Removing the tag of the directory you're in makes the file leave the panel;
 The [`Justfile`](./Justfile) wraps the common tasks:
 
 ```sh
-just test     # cargo nextest run
-just clippy   # cargo clippy
-just audit    # cargo audit
+just check     # fmt --check, clippy, tests
+just test      # cargo test
+just nextest # cargo nextest run (install: cargo install cargo-nextest)
+just clippy    # cargo clippy
+just audit     # cargo audit
+just e2e-tests # build + the real-mount conformance suite
 ```
 
 The codebase is split into:
@@ -219,7 +222,7 @@ The codebase is split into:
 - `src/tagfs.rs` — the FUSE filesystem implementation and inode bookkeeping.
 - `src/main.rs` — CLI parsing and mount setup.
 
-It ships with an extensive unit/integration test suite (`cargo nextest run`).
+It ships with an extensive unit/integration test suite (`cargo test`).
 
 ## Notes & limitations
 
