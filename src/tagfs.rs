@@ -1537,7 +1537,12 @@ impl Filesystem for TagFs {
                 Some(InodeEntry::File(basename)) => {
                     let basename = basename.clone();
                     let full_path = self.resolve_file_path(&basename, &state)?;
-                    drop(state);
+
+                    // Hold the read guard across the metadata syscalls below,
+                    // as open does: a replace rename serializes against the
+                    // write guard, so chmod/chown/truncate/utimensat land on
+                    // the file this inode denoted - never a different file
+                    // that took its path in between.
 
                     let path_c = std::ffi::CString::new(full_path.as_os_str().as_encoded_bytes())
                         .map_err(|_| Errno::from(libc::EINVAL))?;
@@ -1603,7 +1608,6 @@ impl Filesystem for TagFs {
                         }
                     }
 
-                    let state = self.state.read().unwrap();
                     let attr = self.file_attr(inode, &basename, &state)?;
                     Ok(ReplyAttr { ttl: TTL, attr })
                 }
@@ -1828,9 +1832,11 @@ impl Filesystem for TagFs {
             };
 
             let full_path = self.resolve_file_path(&basename, &state)?;
-            drop(state);
 
             log::debug!("readlink: {:?}", basename);
+            // Hold the read guard across read_link, as open does: a replace
+            // rename serializes against the write guard, so the target read
+            // belongs to the file this inode denoted.
             let target = std::fs::read_link(&full_path)
                 .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))?;
             Ok(ReplyData {
@@ -6683,5 +6689,71 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, libc::EPERM.into());
+    }
+
+    // --- setattr / readlink handlers ---
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn setattr_mode_lands_on_physical_file() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+        let ino = file_ino(&tagfs, "song.mp3");
+
+        let reply = tagfs
+            .setattr(
+                req(),
+                ino,
+                None,
+                SetAttr {
+                    mode: Some(0o600),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(reply.attr.perm, 0o600);
+        let meta = fs::symlink_metadata(root.join("music/song.mp3")).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn setattr_truncate_lands_on_physical_file() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+        let ino = file_ino(&tagfs, "song.mp3");
+
+        let reply = tagfs
+            .setattr(
+                req(),
+                ino,
+                None,
+                SetAttr {
+                    size: Some(3),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(reply.attr.size, 3);
+        let meta = fs::symlink_metadata(root.join("music/song.mp3")).unwrap();
+        assert_eq!(meta.size(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn readlink_returns_target_of_inode_file() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        write_test_layout(&root);
+        std::os::unix::fs::symlink("readme.txt", root.join("link.txt")).unwrap();
+        let scan = crate::scanner::scan_tree(&root, false).unwrap();
+        let tagfs = TagFs::new(root.to_path_buf(), scan);
+        let ino = file_ino(&tagfs, "link.txt");
+
+        let reply = tagfs.readlink(req(), ino).await.unwrap();
+        assert_eq!(std::str::from_utf8(&reply.data).unwrap(), "readme.txt");
     }
 }

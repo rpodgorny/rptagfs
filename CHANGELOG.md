@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `rmdir` of a tag that exists only inside a larger tag set fails with `ENOENT` instead of reporting success.
+- Metadata changes (`chmod`, `chown`, `truncate`, timestamps) and `readlink` no longer act on the wrong file when a rename onto an existing file replaces the target mid-operation.
 
 ### Security
 
