@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `rmdir` of a tag that exists only inside a larger tag set fails with `ENOENT` instead of reporting success.
+
 ### Security
 
 ## [0.3.0] - 2026-12-16

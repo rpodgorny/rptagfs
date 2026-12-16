@@ -1958,14 +1958,22 @@ impl Filesystem for TagFs {
             let mut child_tags = parent_tags;
             child_tags.insert(name_str.clone());
 
+            // The tag set must be a real directory. A name can be visible
+            // and lookup-able without being one: the root lists every tag
+            // from the index, so a tag that lives only inside a larger set
+            // (e.g. `rock` under `music/`) is denoted at the root while
+            // `{rock}` is not a tagdirs key. Removing nothing and returning
+            // Ok would leave the entry listed; report ENOENT instead.
+            let Some(dirs) = state.tagdirs.get(&child_tags).cloned() else {
+                return Err(libc::ENOENT.into());
+            };
+
             // Remove physical dirs
-            if let Some(dirs) = state.tagdirs.get(&child_tags) {
-                for dir in dirs.clone() {
-                    let full_path = self.root.join(&dir);
-                    if full_path.exists() {
-                        std::fs::remove_dir(&full_path)
-                            .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))?;
-                    }
+            for dir in dirs {
+                let full_path = self.root.join(&dir);
+                if full_path.exists() {
+                    std::fs::remove_dir(&full_path)
+                        .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))?;
                 }
             }
 
@@ -3690,6 +3698,53 @@ mod tests {
             .unwrap()
             .tagdirs
             .contains_key(&BTreeSet::from(["music".to_string()])));
+    }
+
+    /// A tag that lives only inside a larger set is visible and lookup-able at
+    /// the root - the root lists every tag from the index - but `{rock}` is not
+    /// a tagdirs key. `rmdir` there must report ENOENT, not a silent Ok that
+    /// leaves the entry listed and still showing its matching files.
+    /// (Reached via `rmdir /mnt/rock` on a real mount.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rmdir_of_tag_only_inside_larger_set_is_enoent() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        // Precondition: "rock" exists only inside {music, rock} and is still
+        // listed at the root.
+        let names: BTreeSet<String> = readdir_entries(&tagfs, ROOT_INODE)
+            .await
+            .iter()
+            .map(|e| e.name.to_string_lossy().to_string())
+            .collect();
+        assert!(names.contains("rock"), "precondition: rock listed at root");
+
+        let err = tagfs
+            .rmdir(req(), ROOT_INODE, OsStr::new("rock"))
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::ENOENT));
+
+        // Nothing changed: the real {music, rock} dir is untouched and the tag
+        // is still listed at the root.
+        {
+            let state = tagfs.state.read().unwrap();
+            assert!(
+                state
+                    .tagdirs
+                    .contains_key(&BTreeSet::from(["music".to_string(), "rock".to_string()])),
+                "the real music/rock dir was removed"
+            );
+        }
+        assert!(root.join("music/rock").is_dir());
+
+        let names: BTreeSet<String> = readdir_entries(&tagfs, ROOT_INODE)
+            .await
+            .iter()
+            .map(|e| e.name.to_string_lossy().to_string())
+            .collect();
+        assert!(names.contains("rock"), "rock vanished from the root");
     }
 
     // Renaming a tag to a special name collides with the special directories

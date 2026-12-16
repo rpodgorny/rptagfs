@@ -56,8 +56,13 @@ tap_fail() {
 	fi
 }
 
-# A known deviation: expected to fail, tagged with the tracker entry number
-# (#5, #18). Reported but not counted against the run.
+# The known-deviation helpers below (tap_todo, tap_xpass, tap_expect) have no
+# callers in cases/ yet: they are prepared for future TAP13 use, marking a
+# test as a known gap until its fix lands. Leave them in place; do not prune
+# them as deadweight.
+
+# A known deviation: expected to fail, tagged with the tracker entry number.
+# Reported but not counted against the run.
 tap_todo() {
 	_inc n
 	_inc todo

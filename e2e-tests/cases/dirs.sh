@@ -79,27 +79,12 @@ dirs_rmdir_untagged_is_eperm() {
 	assert_errno "rmdir _untagged is EPERM" EPERM rmdir "$MNT/_untagged"
 }
 
-# --- tracker #5: rmdir of a tag with no physical directory -----------------
-# Intended: rmdir of a tag that exists only inside a larger one, seen at the
-# root, fails ENOENT. Today it returns success having removed nothing.
-check_5_rmdir_orphan_is_enoent() {
-	local err rc
-	err=$(rmdir "$MNT/rock" 2>&1)
-	rc=$?
-	if [ "$rc" -eq 0 ]; then
-		# Known gap #5: rmdir reports success having removed nothing.
-		return 1
-	fi
-	if printf '%s' "$err" | LC_ALL=C grep -q "No such file or directory"; then
-		# Intended: the orphan tag is ENOENT at the root.
-		return 0
-	fi
-	# Neither the known gap nor the intended failure.
-	return 2
-}
-
+# rmdir of a tag that exists only inside a larger one, seen at the root, is
+# ENOENT: it has no physical directory of its own to remove, and the tag stays
+# listed.
 dirs_rmdir_orphan_tag() {
-	tap_expect "rmdir of an orphan tag is ENOENT (#5)" "#5" check_5_rmdir_orphan_is_enoent
+	assert_errno "rmdir of an orphan tag is ENOENT" ENOENT rmdir "$MNT/rock"
+	assert_ls "the orphan tag stays listed" "$MNT" "_all _untagged music photos rock"
 }
 
 add_test dirs_mkdir_creates_tag_dir
