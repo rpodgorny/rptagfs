@@ -6703,7 +6703,7 @@ mod tests {
     // --- setattr / readlink handlers ---
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn setattr_mode_lands_on_physical_file() {
+    async fn setattr_mode_changes_the_physical_file() {
         let dir = tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let tagfs = make_test_tagfs(&root);
@@ -6728,7 +6728,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn setattr_truncate_lands_on_physical_file() {
+    async fn setattr_truncate_changes_the_physical_file() {
         let dir = tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let tagfs = make_test_tagfs(&root);
