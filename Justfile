@@ -12,3 +12,7 @@ clippy:
 
 audit:
   cargo audit
+
+e2e-tests:
+  cargo build
+  ./e2e-tests/run.sh
