@@ -1912,6 +1912,15 @@ impl Filesystem for TagFs {
 
             let mut state = self.state.write().unwrap();
 
+            // The parent must denote the file, the rule lookup applies:
+            // deciding from the global files map instead lets a caller
+            // that bypasses the kernel's pre-op lookup delete a file the
+            // addressed parent cannot see. Denotation::File implies the
+            // file is in state, so the lookup below cannot fail.
+            if !matches!(state.denotation(parent, &name_str), Some(Denotation::File)) {
+                return Err(libc::ENOENT.into());
+            }
+
             // Verify file exists
             let entry = state
                 .files
@@ -6755,5 +6764,100 @@ mod tests {
 
         let reply = tagfs.readlink(req(), ino).await.unwrap();
         assert_eq!(std::str::from_utf8(&reply.data).unwrap(), "readme.txt");
+    }
+
+    // --- unlink: parent visibility ---
+
+    /// The kernel's pre-op lookup keeps standard tools away from a
+    /// (parent, name) pair whose lookup failed, but a raw client can
+    /// address any pair: unlink has to apply the same visibility rule
+    /// lookup does, or a file the parent cannot see is deletable
+    /// through it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unlink_through_a_parent_that_cannot_see_the_file_is_enoent() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+        let photos_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["photos".to_string()]));
+
+        // song.mp3 carries {music}: neither the photos dir nor the root
+        // (which shows no files) denotes it.
+        let err = tagfs
+            .unlink(req(), photos_ino, OsStr::new("song.mp3"))
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::ENOENT));
+        let err = tagfs
+            .unlink(req(), ROOT_INODE, OsStr::new("song.mp3"))
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::ENOENT));
+
+        // The file survives, on disk and in state.
+        assert!(root.join("music/song.mp3").exists());
+        assert!(tagfs.state.read().unwrap().files.contains_key("song.mp3"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unlink_under_special_dirs_follows_their_rules() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        // _untagged denotes only untagged files: song.mp3 carries {music}.
+        let err = tagfs
+            .unlink(req(), UNTAGGED_INODE, OsStr::new("song.mp3"))
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::ENOENT));
+
+        // _all denotes every file.
+        tagfs
+            .unlink(req(), ALL_INODE, OsStr::new("song.mp3"))
+            .await
+            .unwrap();
+        assert!(!root.join("music/song.mp3").exists());
+        {
+            let state = tagfs.state.read().unwrap();
+            assert!(!state.files.contains_key("song.mp3"));
+            assert!(!state.by_tags["music"].contains("song.mp3"));
+        }
+
+        // And the untagged file deletes through _untagged.
+        tagfs
+            .unlink(req(), UNTAGGED_INODE, OsStr::new("readme.txt"))
+            .await
+            .unwrap();
+        assert!(!root.join("readme.txt").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unlink_under_a_tag_dir_that_sees_the_file_deletes_it() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+
+        tagfs
+            .unlink(req(), music_ino, OsStr::new("song.mp3"))
+            .await
+            .unwrap();
+
+        assert!(!root.join("music/song.mp3").exists());
+        let state = tagfs.state.read().unwrap();
+        assert!(!state.files.contains_key("song.mp3"));
+        assert!(!state.by_tags["music"].contains("song.mp3"));
+        // heavy.mp3 shares the tag but has its own name.
+        assert!(state.by_tags["music"].contains("heavy.mp3"));
     }
 }
