@@ -626,6 +626,148 @@ impl FsState {
         Ok(())
     }
 
+    /// Rename a file onto an existing basename, replacing it - POSIX
+    /// `rename(2)` overwrite semantics (ADR 0002). The displaced file
+    /// dies: state, tag membership, physical file, inode number.
+    ///
+    /// The survivor's final tag set is the same difference the plain
+    /// rename path applies (`add_remove_tags`): its tags outside the
+    /// source and destination tag sets survive, so an overwrite rename
+    /// keeps the memberships a rename to a free name would keep, and
+    /// the survivor lands in the directory of the resulting tag set.
+    ///
+    /// The caller reaches this only when the destination basename is
+    /// visible under the destination parent, so the displaced file is
+    /// well defined; `new_bn` must differ from `old_bn` (the same-name
+    /// case is a pure retag and never collides).
+    ///
+    /// Physical ordering is crash-first: one `rename(2)` atomically
+    /// replaces the displaced file with the survivor, and only then
+    /// does state change. When the survivor's final home differs from
+    /// the displaced file's path, a second `rename(2)` moves it on -
+    /// its source path is free by then, and a crash before that move
+    /// leaves a single file at the displaced path that state agrees
+    /// with; a rescan reconciles the tags. A failed or refused rename
+    /// never leaves state and disk disagreeing: the atomic replace is
+    /// the first physical step, so a permission error on the displaced
+    /// file's directory fails the rename before anything moves. A
+    /// refusal can leave the destination's tag directory pre-created -
+    /// the same harmless leak `add_remove_tags` has.
+    fn rename_file_onto(
+        &mut self,
+        old_bn: &str,
+        new_bn: &str,
+        old_base: &BTreeSet<String>,
+        new_base: &BTreeSet<String>,
+        root: &Path,
+    ) -> std::io::Result<()> {
+        let entry = self
+            .files
+            .get(old_bn)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
+        let old_ffn = entry.ffn.clone();
+        let old_tags = entry.tags.clone();
+        let displaced = self
+            .files
+            .get(new_bn)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
+        let displaced_ffn = displaced.ffn.clone();
+        let displaced_tags = displaced.tags.clone();
+
+        // The survivor's final tag set: the same difference the plain
+        // path applies, so memberships outside the source and destination
+        // directories survive.
+        let mut final_tags: BTreeSet<String> = old_tags.difference(old_base).cloned().collect();
+        final_tags.extend(new_base.iter().cloned());
+
+        // The survivor's final home: the directory of its tag set,
+        // created when new.
+        let dir = self.get_dir_for_tags(&final_tags, root)?;
+        let final_ffn = if dir.as_os_str().is_empty() {
+            PathBuf::from(new_bn)
+        } else {
+            dir.join(new_bn)
+        };
+
+        let full_old = root.join(&old_ffn);
+        let full_displaced = root.join(&displaced_ffn);
+        let full_final = root.join(&final_ffn);
+
+        // Refuse to clobber a physical file state does not know about -
+        // unless it is the survivor itself (a scanner-suffixed duplicate
+        // can have its ffn equal to the rename target's path; the
+        // replace below moves the survivor away, freeing it) or the
+        // displaced file's own path (the replace's target).
+        if full_final.exists() && full_final != full_old && full_final != full_displaced {
+            return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+        }
+
+        // Replace the displaced file atomically: one rename(2), so the
+        // replacement either happened or nothing did. A permission
+        // error on the displaced file's directory fails here, with state
+        // untouched and the survivor unmoved.
+        std::fs::rename(&full_old, &full_displaced)?;
+
+        // The displaced file dies: tag membership, state, inode. Its
+        // tags die with it.
+        self.files.remove(new_bn);
+        for tag in &displaced_tags {
+            if let Some(set) = self.by_tags.get_mut(tag) {
+                set.remove(new_bn);
+            }
+        }
+        self.inode_table.remove_file(new_bn);
+
+        // The survivor stands at the displaced file's path under the new
+        // basename, carrying its final tag set.
+        let mut entry = self.files.remove(old_bn).unwrap();
+        entry.ffn = displaced_ffn.clone();
+        entry.tags = final_tags.clone();
+        self.files.insert(new_bn.to_string(), entry);
+        for tag in &old_tags {
+            if let Some(set) = self.by_tags.get_mut(tag) {
+                set.remove(old_bn);
+            }
+        }
+        for tag in &final_tags {
+            self.by_tags
+                .entry(tag.clone())
+                .or_default()
+                .insert(new_bn.to_string());
+        }
+
+        // The displaced inode number dies with the file (`next_inode`
+        // never reuses numbers); the survivor keeps its number under the
+        // new name (ADR 0001).
+        self.inode_table.rename_file(old_bn, new_bn);
+
+        log::debug!(
+            "tag change: {} deleted [{}]",
+            new_bn,
+            fmt_tags(&displaced_tags)
+        );
+        log::debug!(
+            "tag change: {} renamed to {} [{}]",
+            old_bn,
+            new_bn,
+            fmt_tags(&final_tags)
+        );
+
+        // Move the survivor on when its final home differs from the
+        // displaced file's path. The source path is free now, and a
+        // crash before this leaves a single file at the displaced path
+        // that state agrees with.
+        if final_ffn != displaced_ffn {
+            std::fs::rename(&full_displaced, &full_final)?;
+            self.files
+                .get_mut(new_bn)
+                .expect("survivor committed above")
+                .ffn = final_ffn;
+        }
+
+        Ok(())
+    }
+
     /// Add and/or remove tags from a file by moving it physically.
     fn add_remove_tags(
         &mut self,
@@ -1147,6 +1289,126 @@ impl TagFs {
             .ok_or_else(|| Errno::from(libc::ENOENT))?;
         Ok(self.root.join(&entry.ffn))
     }
+
+    /// Shared body of `rename` and `rename2`. `replace` decides what a
+    /// destination denoting a visible file means: POSIX `rename(2)`
+    /// replaces it; RENAME_NOREPLACE refuses with EEXIST.
+    fn rename_common(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        new_parent: u64,
+        new_name: &OsStr,
+        replace: bool,
+    ) -> FuseResult<()> {
+        block_in_place(|| {
+            let name_str = name.to_string_lossy().to_string();
+            let new_name_str = new_name.to_string_lossy().to_string();
+            log::debug!(
+                "rename: parent={} name={:?} -> new_parent={} new_name={:?} replace={}",
+                parent,
+                name_str,
+                new_parent,
+                new_name_str,
+                replace
+            );
+
+            let mut state = self.state.write().unwrap();
+
+            // A retag moves the file from the source parent's tag set to
+            // the destination's. Both endpoints address the file by
+            // `name_str`, not `new_name_str`: the target set is read
+            // before the physical rename, when the file is still under
+            // its source name.
+            let old_tags = state.retag_baseline(parent, &name_str)?;
+            let new_tags = state.retag_baseline(new_parent, &name_str)?;
+
+            // What (parent, name) denotes decides tag rename vs file
+            // rename, and gates the file branch: a basename that exists
+            // somewhere is not enough - the parent must denote the file.
+            // Deciding from the global maps instead misdirects renames to
+            // objects the user did not address.
+            match state.denotation(parent, &name_str) {
+                Some(Denotation::TagDir(_)) => {
+                    // Tag rename: the name denotes a tag dir under this parent.
+                    state
+                        .rename_tag(&name_str, &new_name_str, &self.root)
+                        .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))?;
+                    return Ok(());
+                }
+                Some(Denotation::File) => {}
+                None => return Err(libc::ENOENT.into()),
+            }
+
+            // File rename/retag
+
+            let survivor: &str = if name_str != new_name_str {
+                // The destination decides what a taken name means here,
+                // by the same denotation rule lookup uses:
+                //
+                // - a visible file: replace it, POSIX rename(2) style -
+                //   the displaced file dies and the survivor takes its
+                //   name, its place, and the destination's tags, keeping
+                //   the memberships outside the source directory that a
+                //   plain rename would keep;
+                // - a tag dir: EISDIR - letting the rename through would
+                //   hand the name to a file and shadow the tag dir;
+                // - nothing: the basename namespace is global, so a name
+                //   taken elsewhere but not visible here is refused with
+                //   EEXIST, the rule `create` applies, rather than
+                //   destroying a file the caller cannot see. A
+                //   caller-side no-clobber guard cannot catch this: stat
+                //   on the name answers ENOENT.
+                match state.denotation(new_parent, &new_name_str) {
+                    Some(Denotation::File) => {
+                        if !replace {
+                            // RENAME_NOREPLACE: the destination is taken.
+                            return Err(libc::EEXIST.into());
+                        }
+                        state
+                            .rename_file_onto(
+                                &name_str,
+                                &new_name_str,
+                                &old_tags,
+                                &new_tags,
+                                &self.root,
+                            )
+                            .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))?;
+                        return Ok(());
+                    }
+                    Some(Denotation::TagDir(_)) => return Err(libc::EISDIR.into()),
+                    None => {
+                        if state.files.contains_key(&new_name_str) {
+                            return Err(libc::EEXIST.into());
+                        }
+                    }
+                }
+
+                // Basename changed and the destination is free (every
+                // taken name returned above): rename the file first.
+                state
+                    .rename_file(&name_str, &new_name_str, &self.root)
+                    .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))?;
+                new_name_str.as_str()
+            } else {
+                // Same basename: a pure retag - the file is its own
+                // destination and can never collide with itself.
+                name_str.as_str()
+            };
+
+            // Retag the survivor toward the destination's tag set.
+            let tags_to_add: BTreeSet<String> = new_tags.difference(&old_tags).cloned().collect();
+            let tags_to_remove: BTreeSet<String> =
+                old_tags.difference(&new_tags).cloned().collect();
+            if !tags_to_add.is_empty() || !tags_to_remove.is_empty() {
+                state
+                    .add_remove_tags(survivor, &tags_to_add, &tags_to_remove, &self.root)
+                    .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))?;
+            }
+
+            Ok(())
+        })
+    }
 }
 
 impl Filesystem for TagFs {
@@ -1433,7 +1695,6 @@ impl Filesystem for TagFs {
             };
 
             let full_path = self.resolve_file_path(&basename, &state)?;
-            drop(state);
 
             log::debug!("open: {:?} -> {:?}", basename, full_path);
 
@@ -1443,7 +1704,12 @@ impl Filesystem for TagFs {
             // Pass through flags, but strip O_CREAT, O_EXCL, O_NOCTTY
             let open_flags = (flags as i32) & !(libc::O_CREAT | libc::O_EXCL | libc::O_NOCTTY);
 
+            // Hold the read guard across the open: a replace rename
+            // serializes against the write guard, so the fd refers to
+            // the file this inode denoted - never a different file that
+            // took its path in between.
             let fd = unsafe { libc::open(path_c.as_ptr(), open_flags) };
+            drop(state);
             if fd < 0 {
                 let err = std::io::Error::last_os_error();
                 return Err(Errno::from(err.raw_os_error().unwrap_or(libc::EIO)));
@@ -1862,77 +2128,32 @@ impl Filesystem for TagFs {
         new_parent: u64,
         new_name: &OsStr,
     ) -> FuseResult<()> {
-        block_in_place(|| {
-            let name_str = name.to_string_lossy().to_string();
-            let new_name_str = new_name.to_string_lossy().to_string();
-            log::debug!(
-                "rename: parent={} name={:?} -> new_parent={} new_name={:?}",
-                parent,
-                name_str,
-                new_parent,
-                new_name_str
-            );
+        self.rename_common(parent, name, new_parent, new_name, true)
+    }
 
-            let mut state = self.state.write().unwrap();
-
-            // A retag moves the file from the source parent's tag set to
-            // the destination's. Both endpoints address the file by
-            // `name_str`, not `new_name_str`: the target set is read
-            // before the physical rename, when the file is still under
-            // its source name.
-            let old_tags = state.retag_baseline(parent, &name_str)?;
-            let new_tags = state.retag_baseline(new_parent, &name_str)?;
-
-            // What (parent, name) denotes decides tag rename vs file
-            // rename, and gates the file branch: a basename that exists
-            // somewhere is not enough - the parent must denote the file.
-            // Deciding from the global maps instead misdirects renames to
-            // objects the user did not address.
-            match state.denotation(parent, &name_str) {
-                Some(Denotation::TagDir(_)) => {
-                    // Tag rename: the name denotes a tag dir under this parent.
-                    state
-                        .rename_tag(&name_str, &new_name_str, &self.root)
-                        .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))?;
-                    return Ok(());
-                }
-                Some(Denotation::File) => {}
-                None => return Err(libc::ENOENT.into()),
-            }
-
-            // File rename/retag
-
-            if name_str != new_name_str {
-                // Basename changed: rename file first
-                state
-                    .rename_file(&name_str, &new_name_str, &self.root)
-                    .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))?;
-
-                // Then handle tag changes on the new basename
-                let tags_to_add: BTreeSet<String> =
-                    new_tags.difference(&old_tags).cloned().collect();
-                let tags_to_remove: BTreeSet<String> =
-                    old_tags.difference(&new_tags).cloned().collect();
-                if !tags_to_add.is_empty() || !tags_to_remove.is_empty() {
-                    state
-                        .add_remove_tags(&new_name_str, &tags_to_add, &tags_to_remove, &self.root)
-                        .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))?;
-                }
-            } else {
-                // Same basename: just add/remove tags
-                let tags_to_add: BTreeSet<String> =
-                    new_tags.difference(&old_tags).cloned().collect();
-                let tags_to_remove: BTreeSet<String> =
-                    old_tags.difference(&new_tags).cloned().collect();
-                if !tags_to_add.is_empty() || !tags_to_remove.is_empty() {
-                    state
-                        .add_remove_tags(&name_str, &tags_to_add, &tags_to_remove, &self.root)
-                        .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))?;
-                }
-            }
-
-            Ok(())
-        })
+    /// renameat2(2) with flags. The kernel sends FUSE_RENAME2 only when
+    /// the daemon answers it (fuse3 negotiates minor 31; on ENOSYS the
+    /// kernel falls back to EINVAL and stops asking). RENAME_NOREPLACE
+    /// is the atomic no-clobber primitive callers build policy on, so it
+    /// maps to "refuse a taken destination"; a flagless call is a plain
+    /// rename (the Linux kernel does not route it here, but answering
+    /// it keeps the contract total); RENAME_EXCHANGE (swap two names)
+    /// and RENAME_WHITEOUT (overlayfs) have no meaning here and are
+    /// EINVAL.
+    async fn rename2(
+        &self,
+        _req: Request,
+        parent: u64,
+        name: &OsStr,
+        new_parent: u64,
+        new_name: &OsStr,
+        flags: u32,
+    ) -> FuseResult<()> {
+        match flags {
+            0 => self.rename_common(parent, name, new_parent, new_name, true),
+            libc::RENAME_NOREPLACE => self.rename_common(parent, name, new_parent, new_name, false),
+            _ => Err(libc::EINVAL.into()),
+        }
     }
 
     // Tags belong to files; directories have no xattrs. Answering ENODATA and
@@ -4426,6 +4647,742 @@ mod tests {
         match state.inode_table.get(ino) {
             Some(InodeEntry::File(bn)) => assert_eq!(bn, "track.mp3"),
             other => panic!("Expected File(\"track.mp3\"), got {:?}", other),
+        }
+    }
+
+    // --- POSIX overwrite-on-rename ---
+    //
+    // `rename(2)` replaces an existing regular-file destination; the
+    // kernel forwards `mv a b` with b present as one RENAME request and
+    // expects the filesystem to do the replace. The destination is judged
+    // by denotation, the same rule lookup uses: a file visible there is
+    // replaced, and the survivor takes the destination's tags (a retag).
+    // The displaced file dies - state, tag membership, physical file,
+    // inode number (ADR 0001's overwrite shape).
+
+    /// Cross-directory replace: the survivor's final path is the
+    /// displaced file's, so one rename(2) does it atomically. The
+    /// survivor's inode number moves to the destination basename; the
+    /// displaced inode dies, answering ENOENT like any unlinked file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename_onto_visible_file_replaces_it() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        // The kernel resolves both endpoints before the rename arrives.
+        let song_ino = file_ino(&tagfs, "song.mp3");
+        let displaced_ino = file_ino(&tagfs, "pic.jpg");
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+        let photos_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["photos".to_string()]));
+
+        tagfs
+            .rename(
+                req(),
+                music_ino,
+                OsStr::new("song.mp3"),
+                photos_ino,
+                OsStr::new("pic.jpg"),
+            )
+            .await
+            .unwrap();
+
+        // The displaced file was replaced in place: the destination's ffn
+        // now holds the survivor's content.
+        assert!(!root.join("music/song.mp3").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("photos/pic.jpg")).unwrap(),
+            "song data"
+        );
+
+        // Inode numbers: the survivor's moved to the destination name,
+        // the displaced file's is gone (ENOENT, as after unlink).
+        tagfs.getattr(req(), song_ino, None, 0).await.unwrap();
+        assert!(tagfs.getattr(req(), displaced_ino, None, 0).await.is_err());
+
+        // The survivor carries the destination's name, tags, and file;
+        // the inode table agrees.
+        let state = tagfs.state.read().unwrap();
+        assert!(!state.files.contains_key("song.mp3"));
+        let pic = &state.files["pic.jpg"];
+        assert_eq!(pic.tags, BTreeSet::from(["photos".to_string()]));
+        assert_eq!(pic.ffn, PathBuf::from("photos/pic.jpg"));
+        assert!(state.by_tags["photos"].contains("pic.jpg"));
+        assert!(!state.by_tags["music"].contains("song.mp3"));
+        match state.inode_table.get(song_ino) {
+            Some(InodeEntry::File(bn)) => assert_eq!(bn, "pic.jpg"),
+            other => panic!("Expected File(\"pic.jpg\"), got {:?}", other),
+        }
+    }
+
+    /// The atomic-save case: temp file and target in the same tag dir.
+    /// The replace is one rename(2) onto the target's own path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename_onto_same_dir_file_replaces_it() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+        tagfs
+            .create(req(), music_ino, OsStr::new("other.mp3"), 0o644, 0)
+            .await
+            .unwrap();
+        let displaced_ino = file_ino(&tagfs, "other.mp3");
+        let song_ino = file_ino(&tagfs, "song.mp3");
+
+        tagfs
+            .rename(
+                req(),
+                music_ino,
+                OsStr::new("song.mp3"),
+                music_ino,
+                OsStr::new("other.mp3"),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join("music/other.mp3")).unwrap(),
+            "song data"
+        );
+
+        tagfs.getattr(req(), song_ino, None, 0).await.unwrap();
+        assert!(tagfs.getattr(req(), displaced_ino, None, 0).await.is_err());
+
+        let state = tagfs.state.read().unwrap();
+        assert!(!state.files.contains_key("song.mp3"));
+        assert_eq!(
+            state.files["other.mp3"].tags,
+            BTreeSet::from(["music".to_string()])
+        );
+    }
+
+    /// Non-atomic placement: the survivor's final directory differs from
+    /// the displaced file's, so the replace lands the survivor at the
+    /// displaced file's path first and state commits before a second
+    /// rename moves it to its final home - a crash anywhere leaves one
+    /// file, never a loss of both. The retag still lands the survivor on
+    /// the destination's tag set.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename_onto_file_in_other_dir_replaces_then_moves() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+        let rock_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["rock".to_string()]));
+        let song_ino = file_ino(&tagfs, "song.mp3");
+        let displaced_ino = file_ino(&tagfs, "heavy.mp3");
+
+        tagfs
+            .rename(
+                req(),
+                music_ino,
+                OsStr::new("song.mp3"),
+                rock_ino,
+                OsStr::new("heavy.mp3"),
+            )
+            .await
+            .unwrap();
+
+        // The displaced file is gone from its old physical home; the
+        // survivor sits in the destination tag set's directory.
+        assert!(!root.join("music/rock/heavy.mp3").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("rock/heavy.mp3")).unwrap(),
+            "song data"
+        );
+
+        tagfs.getattr(req(), song_ino, None, 0).await.unwrap();
+        assert!(tagfs.getattr(req(), displaced_ino, None, 0).await.is_err());
+
+        let state = tagfs.state.read().unwrap();
+        assert!(!state.files.contains_key("song.mp3"));
+        let heavy = &state.files["heavy.mp3"];
+        assert_eq!(heavy.tags, BTreeSet::from(["rock".to_string()]));
+        assert_eq!(heavy.ffn, PathBuf::from("rock/heavy.mp3"));
+        assert!(state.by_tags["rock"].contains("heavy.mp3"));
+        assert!(!state.by_tags["music"].contains("song.mp3"));
+        assert!(!state.by_tags["music"].contains("heavy.mp3"));
+        match state.inode_table.get(song_ino) {
+            Some(InodeEntry::File(bn)) => assert_eq!(bn, "heavy.mp3"),
+            other => panic!("Expected File(\"heavy.mp3\"), got {:?}", other),
+        }
+    }
+
+    /// A physical file at the survivor's final path that state does not
+    /// know about would be clobbered by the move; the rename refuses
+    /// with EEXIST instead, and nothing is moved or removed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename_onto_untracked_physical_collision_is_eexist() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+        let rock_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["rock".to_string()]));
+
+        // An external file at the survivor's final path, unknown to state.
+        fs::create_dir_all(root.join("rock")).unwrap();
+        fs::write(root.join("rock/heavy.mp3"), "stranger").unwrap();
+
+        let err = tagfs
+            .rename(
+                req(),
+                music_ino,
+                OsStr::new("song.mp3"),
+                rock_ino,
+                OsStr::new("heavy.mp3"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::EEXIST));
+
+        // Nothing moved: source and displaced file are both intact.
+        assert_eq!(
+            fs::read_to_string(root.join("music/song.mp3")).unwrap(),
+            "song data"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("music/rock/heavy.mp3")).unwrap(),
+            "heavy data"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("rock/heavy.mp3")).unwrap(),
+            "stranger"
+        );
+        let state = tagfs.state.read().unwrap();
+        assert!(state.files.contains_key("song.mp3"));
+        assert_eq!(
+            state.files["heavy.mp3"].ffn,
+            PathBuf::from("music/rock/heavy.mp3")
+        );
+    }
+
+    /// The destination basename exists globally but is not visible under
+    /// the destination parent (the root never shows files): the rename
+    /// refuses with EEXIST - the same rule `create` applies to the global
+    /// basename namespace - rather than silently destroying a file the
+    /// caller cannot see. A no-clobber guard in the caller cannot help:
+    /// `stat` on the name answers ENOENT, so the guard passes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename_onto_invisible_basename_is_eexist() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+
+        let err = tagfs
+            .rename(
+                req(),
+                music_ino,
+                OsStr::new("song.mp3"),
+                ROOT_INODE,
+                OsStr::new("pic.jpg"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::EEXIST));
+
+        // Both files are untouched.
+        assert_eq!(
+            fs::read_to_string(root.join("music/song.mp3")).unwrap(),
+            "song data"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("photos/pic.jpg")).unwrap(),
+            "pic data"
+        );
+        let state = tagfs.state.read().unwrap();
+        assert!(state.files.contains_key("song.mp3"));
+        assert!(state.files.contains_key("pic.jpg"));
+    }
+
+    /// The destination name denotes a tag dir (the root lists "rock":
+    /// heavy.mp3 carries it). Renaming a file onto a directory is EISDIR,
+    /// as everywhere else; letting the rename through would hand the name
+    /// to a file and shadow the tag dir in every listing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename_onto_tag_dir_is_eisdir() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+
+        let err = tagfs
+            .rename(
+                req(),
+                music_ino,
+                OsStr::new("song.mp3"),
+                ROOT_INODE,
+                OsStr::new("rock"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::EISDIR));
+
+        // The tag dir and the file are both untouched.
+        assert!(root.join("music/rock").is_dir());
+        let state = tagfs.state.read().unwrap();
+        assert!(state.files.contains_key("song.mp3"));
+        assert!(!state.files.contains_key("rock"));
+        assert!(state
+            .tagdirs
+            .contains_key(&BTreeSet::from(["music".to_string(), "rock".to_string()])));
+    }
+
+    // --- rename2: RENAME_NOREPLACE ---
+    //
+    // The kernel sends FUSE_RENAME2 for renameat2(2) with flags once the
+    // daemon answers rename2 (fuse3 negotiates minor 31; on ENOSYS the
+    // kernel falls back to EINVAL and stops asking). RENAME_NOREPLACE is
+    // the atomic no-clobber primitive callers build policy on: the
+    // destination is never replaced, and the check races nothing because
+    // the whole rename runs under the state write lock.
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename2_noreplace_onto_existing_file_is_eexist() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+        let photos_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["photos".to_string()]));
+
+        let err = tagfs
+            .rename2(
+                req(),
+                music_ino,
+                OsStr::new("song.mp3"),
+                photos_ino,
+                OsStr::new("pic.jpg"),
+                libc::RENAME_NOREPLACE,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::EEXIST));
+
+        // Neither file moved.
+        assert_eq!(
+            fs::read_to_string(root.join("music/song.mp3")).unwrap(),
+            "song data"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("photos/pic.jpg")).unwrap(),
+            "pic data"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename2_noreplace_to_free_name_renames() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+        let song_ino = file_ino(&tagfs, "song.mp3");
+
+        tagfs
+            .rename2(
+                req(),
+                music_ino,
+                OsStr::new("song.mp3"),
+                music_ino,
+                OsStr::new("track.mp3"),
+                libc::RENAME_NOREPLACE,
+            )
+            .await
+            .unwrap();
+
+        assert!(!root.join("music/song.mp3").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("music/track.mp3")).unwrap(),
+            "song data"
+        );
+        tagfs.getattr(req(), song_ino, None, 0).await.unwrap();
+
+        let state = tagfs.state.read().unwrap();
+        assert!(!state.files.contains_key("song.mp3"));
+        assert_eq!(
+            state.files["track.mp3"].tags,
+            BTreeSet::from(["music".to_string()])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename2_rejects_unsupported_flags() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+
+        // RENAME_EXCHANGE (swap two names) and RENAME_WHITEOUT
+        // (overlayfs) have no meaning here; any combination beyond bare
+        // RENAME_NOREPLACE is EINVAL.
+        for flags in [
+            libc::RENAME_EXCHANGE,
+            libc::RENAME_WHITEOUT,
+            libc::RENAME_NOREPLACE | libc::RENAME_WHITEOUT,
+        ] {
+            let err = tagfs
+                .rename2(
+                    req(),
+                    music_ino,
+                    OsStr::new("song.mp3"),
+                    music_ino,
+                    OsStr::new("track.mp3"),
+                    flags,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err, Errno::from(libc::EINVAL), "flags {flags:#x}");
+        }
+
+        // Nothing moved.
+        assert!(root.join("music/song.mp3").exists());
+        assert!(!root.join("music/track.mp3").exists());
+    }
+
+    /// A flagless rename2 is a plain rename. The Linux kernel never sends
+    /// it (a rename without flags arrives as FUSE_RENAME), but answering
+    /// it as a replace keeps the contract total if a kernel ever routes
+    /// it here.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename2_zero_flags_renames_like_plain() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+        let photos_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["photos".to_string()]));
+
+        // Free name: renames.
+        tagfs
+            .rename2(
+                req(),
+                music_ino,
+                OsStr::new("song.mp3"),
+                music_ino,
+                OsStr::new("track.mp3"),
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("music/track.mp3")).unwrap(),
+            "song data"
+        );
+
+        // Taken name: replaces, like the plain rename path.
+        tagfs
+            .rename2(
+                req(),
+                music_ino,
+                OsStr::new("track.mp3"),
+                photos_ino,
+                OsStr::new("pic.jpg"),
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("photos/pic.jpg")).unwrap(),
+            "song data"
+        );
+        assert!(!root.join("music/track.mp3").exists());
+    }
+
+    /// An overwrite rename must not drop memberships a plain rename
+    /// keeps: the survivor's final tag set is the same difference the
+    /// plain path applies, so tags outside the source and destination
+    /// directories survive and the survivor lands in the directory of
+    /// the resulting tag set.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename_onto_multi_tag_survivor_keeps_extra_memberships() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+        let photos_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["photos".to_string()]));
+
+        let survivor_ino = file_ino(&tagfs, "heavy.mp3");
+        let displaced_ino = file_ino(&tagfs, "pic.jpg");
+
+        // heavy.mp3 carries {music, rock}; the destination's tag set is
+        // {photos}, so the survivor's final set is {rock, photos}.
+        tagfs
+            .rename(
+                req(),
+                music_ino,
+                OsStr::new("heavy.mp3"),
+                photos_ino,
+                OsStr::new("pic.jpg"),
+            )
+            .await
+            .unwrap();
+
+        assert!(!root.join("music/rock/heavy.mp3").exists());
+        assert!(!root.join("photos/pic.jpg").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("photos/rock/pic.jpg")).unwrap(),
+            "heavy data"
+        );
+
+        // Inode numbers: the survivor's moved to the destination name,
+        // the displaced file's is gone.
+        tagfs.getattr(req(), survivor_ino, None, 0).await.unwrap();
+        assert!(tagfs.getattr(req(), displaced_ino, None, 0).await.is_err());
+
+        let state = tagfs.state.read().unwrap();
+        let pic = &state.files["pic.jpg"];
+        assert_eq!(
+            pic.tags,
+            BTreeSet::from(["rock".to_string(), "photos".to_string()])
+        );
+        assert_eq!(pic.ffn, PathBuf::from("photos/rock/pic.jpg"));
+        assert!(state.by_tags["rock"].contains("pic.jpg"));
+        assert!(state.by_tags["photos"].contains("pic.jpg"));
+        assert!(!state.by_tags["music"].contains("pic.jpg"));
+        match state.inode_table.get(survivor_ino) {
+            Some(InodeEntry::File(bn)) => assert_eq!(bn, "pic.jpg"),
+            other => panic!("Expected File(\"pic.jpg\"), got {:?}", other),
+        }
+    }
+
+    /// A physical failure during the replace must leave state and disk
+    /// untouched: the atomic replace is the first physical step, so an
+    /// unwritable displaced directory fails the rename before anything
+    /// moves. Skipped as root: root bypasses the permission bits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename_onto_replace_failure_leaves_state_and_disk_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+
+        // The displaced file lives in a read-only directory: replacing
+        // it needs write permission there.
+        fs::set_permissions(root.join("music/rock"), fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = tagfs
+            .rename(
+                req(),
+                music_ino,
+                OsStr::new("song.mp3"),
+                music_ino,
+                OsStr::new("heavy.mp3"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::EACCES));
+
+        fs::set_permissions(root.join("music/rock"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Nothing moved: the survivor is still where it was, the
+        // displaced file is intact, and no copy appeared at the final
+        // path.
+        assert_eq!(
+            fs::read_to_string(root.join("music/song.mp3")).unwrap(),
+            "song data"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("music/rock/heavy.mp3")).unwrap(),
+            "heavy data"
+        );
+        assert!(!root.join("music/heavy.mp3").exists());
+        let state = tagfs.state.read().unwrap();
+        assert_eq!(state.files["song.mp3"].ffn, PathBuf::from("music/song.mp3"));
+        assert_eq!(
+            state.files["heavy.mp3"].ffn,
+            PathBuf::from("music/rock/heavy.mp3")
+        );
+    }
+
+    /// A scanner-suffixed duplicate keeps its physical name: state says
+    /// `song.__1.mp3` but the file sits at `music/song.mp3`. Renaming
+    /// it onto the name `song.mp3` must not EEXIST on the survivor's
+    /// own path - the atomic replace moves the survivor away first,
+    /// freeing the path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename_onto_scanner_suffixed_file_can_take_its_own_ffn() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+
+        let survivor_ino = file_ino(&tagfs, "song.mp3");
+
+        // Simulate the scanner's suffixing: the file at music/song.mp3
+        // carries the basename song.__1.mp3 while its ffn stays put.
+        {
+            let mut state = tagfs.state.write().unwrap();
+            let entry = state.files.remove("song.mp3").unwrap();
+            state.files.insert("song.__1.mp3".to_string(), entry);
+            let music = state.by_tags.get_mut("music").unwrap();
+            music.remove("song.mp3");
+            music.insert("song.__1.mp3".to_string());
+            state.inode_table.rename_file("song.mp3", "song.__1.mp3");
+        }
+
+        // The displaced file: basename song.mp3 at a different ffn,
+        // still visible under music - like the first copy the scanner
+        // found and kept the name for.
+        fs::rename(
+            root.join("music/rock/heavy.mp3"),
+            root.join("music/rock/song.mp3"),
+        )
+        .unwrap();
+        {
+            let mut state = tagfs.state.write().unwrap();
+            let mut entry = state.files.remove("heavy.mp3").unwrap();
+            entry.ffn = PathBuf::from("music/rock/song.mp3");
+            state.files.insert("song.mp3".to_string(), entry);
+            for tag in ["music", "rock"] {
+                let set = state.by_tags.get_mut(tag).unwrap();
+                set.remove("heavy.mp3");
+                set.insert("song.mp3".to_string());
+            }
+            state.inode_table.rename_file("heavy.mp3", "song.mp3");
+        }
+        let displaced_ino = file_ino(&tagfs, "song.mp3");
+
+        tagfs
+            .rename(
+                req(),
+                music_ino,
+                OsStr::new("song.__1.mp3"),
+                music_ino,
+                OsStr::new("song.mp3"),
+            )
+            .await
+            .unwrap();
+
+        // The survivor took the name and its own former ffn.
+        assert_eq!(
+            fs::read_to_string(root.join("music/song.mp3")).unwrap(),
+            "song data"
+        );
+        assert!(!root.join("music/rock/song.mp3").exists());
+
+        tagfs.getattr(req(), survivor_ino, None, 0).await.unwrap();
+        assert!(tagfs.getattr(req(), displaced_ino, None, 0).await.is_err());
+
+        let state = tagfs.state.read().unwrap();
+        let song = &state.files["song.mp3"];
+        assert_eq!(song.tags, BTreeSet::from(["music".to_string()]));
+        assert_eq!(song.ffn, PathBuf::from("music/song.mp3"));
+        assert!(!state.files.contains_key("song.__1.mp3"));
+        assert!(state.by_tags["music"].contains("song.mp3"));
+        assert!(!state.by_tags["rock"].contains("song.mp3"));
+        match state.inode_table.get(survivor_ino) {
+            Some(InodeEntry::File(bn)) => assert_eq!(bn, "song.mp3"),
+            other => panic!("Expected File(\"song.mp3\"), got {:?}", other),
         }
     }
 

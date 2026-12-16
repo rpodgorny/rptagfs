@@ -58,30 +58,27 @@ rename_tag_renames_everywhere() {
 	assert_absent "tag rename moves the physical dir" "$SRC/music" "src/music still present"
 }
 
-# --- tracker #18: rename onto an existing file -----------------------------
-# Intended: POSIX-style overwrite - the destination is replaced. Today the
-# rename fails EEXIST.
-check_18_rename_overwrites() {
-	local err ino_before ino_after
-	ino_before=$(ino "$MNT/music/song.mp3")
-	if err=$(mv "$MNT/music/song.mp3" "$MNT/photos/pic.jpg" 2>&1); then
-		# Intended: POSIX overwrite. The destination now holds the
-		# source's content, the old name is gone, and the source inode
-		# survives (contract 8 applies to overwrite renames too).
-		[ "$(cat "$MNT/photos/pic.jpg")" = "song content" ] || return 2
-		test ! -e "$MNT/music/song.mp3" || return 2
-		ino_after=$(ino "$MNT/photos/pic.jpg")
-		[ -n "$ino_before" ] && [ "$ino_before" = "$ino_after" ] || return 2
-		return 0
-	fi
-	case "$err" in
-	*"File exists"*) return 1 ;;
-	*) return 2 ;;
-	esac
-}
-
+# --- POSIX overwrite-on-rename ----------------------------------------------
+# rename(2) replaces an existing regular-file destination: the displaced
+# file dies, the survivor takes the destination's name, place, and tags,
+# and keeps its own inode number.
 rename_onto_existing_file() {
-	tap_expect "rename onto an existing file overwrites (#18)" "#18" check_18_rename_overwrites
+	local ino_before ino_after
+	ino_before=$(ino "$MNT/music/song.mp3")
+	if ! mv "$MNT/music/song.mp3" "$MNT/photos/pic.jpg"; then
+		tap_fail "rename onto an existing file overwrites" "mv failed"
+		return
+	fi
+	assert_eq "overwrite puts the source content at the destination" \
+		"song content" "$(cat "$MNT/photos/pic.jpg")"
+	assert_absent "overwrite removes the source name" \
+		"$MNT/music/song.mp3" "song.mp3 still present"
+	ino_after=$(ino "$MNT/photos/pic.jpg")
+	assert_ino_eq "overwrite rename preserves the inode number" \
+		"$ino_before" "$ino_after"
+	assert_xattr_eq "overwrite retags the survivor to the destination" \
+		"$MNT/photos/pic.jpg" "user.xdg.tags" "photos"
+	assert_src_count "overwrite replaces exactly one physical file" "pic.jpg" 1
 }
 
 add_test rename_file_same_dir
