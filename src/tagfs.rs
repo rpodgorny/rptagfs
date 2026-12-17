@@ -2117,6 +2117,17 @@ impl Filesystem for TagFs {
                 return Err(libc::EEXIST.into());
             }
 
+            // A name that denotes a tag dir under this parent is taken
+            // too, even when no file carries it: the file would win its
+            // name over the tag dir (denotation's rule) and shadow it.
+            // The kernel's pre-create lookup normally refuses the name
+            // first, but a raw FUSE client bypassing kernel path
+            // resolution reaches this handler. Same EEXIST as the
+            // basename check above.
+            if state.tag_available(&tags, &name_str) {
+                return Err(libc::EEXIST.into());
+            }
+
             // Get or create physical directory
             let dir = state
                 .get_dir_for_tags(&tags, &self.root)
@@ -3691,6 +3702,80 @@ mod tests {
         // No file leaked into the source root, and state is untouched.
         assert!(!root.join("y.txt").exists(), "file leaked into source root");
         assert!(!tagfs.state.read().unwrap().files.contains_key("y.txt"));
+    }
+
+    /// A raw FUSE client can create a file whose name lookup denotes as a
+    /// tag dir: the kernel's pre-create lookup refuses the name first, but
+    /// a client bypassing kernel path resolution reaches the handler. The
+    /// file would win its name over the tag dir and shadow it, so create
+    /// refuses with EEXIST. The tag dir has no physical directory under
+    /// the parent's path here, or the O_EXCL open would refuse the name
+    /// anyway and the test would pass without the check.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_on_available_tag_is_rejected() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        // The {music, rock} tag dir lives at rock/music, so music/rock
+        // does not exist on disk: nothing but the check stops the create.
+        fs::create_dir_all(root.join("music")).unwrap();
+        fs::create_dir_all(root.join("rock/music")).unwrap();
+        fs::write(root.join("music/song.mp3"), "song data").unwrap();
+        fs::write(root.join("rock/music/heavy.mp3"), "heavy data").unwrap();
+        let scan = crate::scanner::scan_tree(&root, false).unwrap();
+        let tagfs = TagFs::new(root.to_path_buf(), scan);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+
+        let err = tagfs
+            .create(req(), music_ino, OsStr::new("rock"), 0o644, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::EEXIST));
+
+        // Nothing leaked: no physical file, no state entry.
+        assert!(!root.join("music/rock").exists(), "file leaked under music");
+        assert!(!tagfs.state.read().unwrap().files.contains_key("rock"));
+
+        // The tag dir still denotes its name.
+        let entry = tagfs
+            .lookup(req(), music_ino, OsStr::new("rock"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(entry.attr.kind, FileType::Directory),
+            "lookup denotes a file"
+        );
+    }
+
+    /// At the root, lookup denotes tag dirs only, so a name a tag carries
+    /// is taken there too: a file created under it would surface only in
+    /// _untagged while the root keeps denoting the tag dir. Same EEXIST
+    /// as under a tag dir.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_tag_name_at_root_is_rejected() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        // The tag "rock" exists, but only as part of {x, rock, y}: no
+        // root-level "rock" directory exists on disk, so nothing but the
+        // check stops the create.
+        fs::create_dir_all(root.join("x/rock/y")).unwrap();
+        fs::write(root.join("x/rock/y/heavy.mp3"), "heavy data").unwrap();
+        let scan = crate::scanner::scan_tree(&root, false).unwrap();
+        let tagfs = TagFs::new(root.to_path_buf(), scan);
+
+        let err = tagfs
+            .create(req(), ROOT_INODE, OsStr::new("rock"), 0o644, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::EEXIST));
+
+        assert!(!root.join("rock").exists(), "file leaked into source root");
+        assert!(!tagfs.state.read().unwrap().files.contains_key("rock"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
