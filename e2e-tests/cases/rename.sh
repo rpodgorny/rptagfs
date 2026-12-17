@@ -81,8 +81,30 @@ rename_onto_existing_file() {
 	assert_src_count "overwrite replaces exactly one physical file" "pic.jpg" 1
 }
 
+# --- tag rename with a repeated component ------------------------------------
+# A source path can repeat a tag name: `rock/rock` is one tag spread over
+# two components. The rename must touch every occurrence; if any is left
+# behind, the file stays listed but becomes unreadable.
+tag_rename_repeated_component() {
+	mkdir -p "$SRC/rock/rock"
+	echo "x content" >"$SRC/rock/rock/x.mp3"
+	start_daemon_or_fail "tag rename with a repeated component"
+	if ! mv "$MNT/rock" "$MNT/jazz"; then
+		tap_fail "tag rename with a repeated component" "mv failed"
+		return
+	fi
+	assert_eq "the repeated-component file is readable after the tag rename" \
+		"x content" "$(cat "$MNT/_all/x.mp3")"
+	assert_eq "the repeated-component file is readable under the new tag" \
+		"x content" "$(cat "$MNT/jazz/x.mp3")"
+	assert_absent "the old tag is gone" "$MNT/rock" "rock still present"
+	assert_eq "the physical tree renames every repeated component" \
+		"jazz/jazz/x.mp3" "$(cd "$SRC" && find . -name '*.mp3' | sed 's|^\./||')"
+}
+
 add_test rename_file_same_dir
 add_test rename_file_cross_dir_new_name
 add_test rename_file_cross_dir_same_name
 add_test rename_tag_renames_everywhere
 add_test rename_onto_existing_file
+add_plain_test tag_rename_repeated_component

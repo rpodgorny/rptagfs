@@ -131,6 +131,20 @@ start_daemon() {
 	wait_mounted "$DAEMON_PID" "$MNT"
 }
 
+# start_daemon_or_fail DESC: start_daemon plus the failure path shared by the
+# mounted runner and self-managed tests that mount their own fixture: dump
+# the daemon log into the TAP stream, emit one TAP fail under DESC, and exit.
+# Tests run inside a subshell with an EXIT trap, so the exit ends the test
+# and the trap tears the mount down; nothing after a failed mount can run.
+start_daemon_or_fail() {
+	if ! start_daemon; then
+		echo "# daemon failed to mount; log:"
+		sed 's/^/# /' "$WORK/daemon.log" 2>/dev/null
+		tap_fail "$1" "daemon did not mount"
+		exit 1
+	fi
+}
+
 teardown() {
 	if [ -n "${MNT:-}" ] && mountpoint -q "$MNT" 2>/dev/null; then
 		fusermount3 -u "$MNT" 2>/dev/null || fusermount3 -uz "$MNT" 2>/dev/null || true
@@ -291,12 +305,7 @@ run_mounted_test() {
 		trap teardown EXIT
 		_test_workdir
 		default_fixture
-		if ! start_daemon; then
-			echo "# daemon failed to mount; log:"
-			sed 's/^/# /' "$WORK/daemon.log" 2>/dev/null
-			tap_fail "$name" "daemon did not mount"
-			exit 1
-		fi
+		start_daemon_or_fail "$name"
 		"$name"
 	)
 }

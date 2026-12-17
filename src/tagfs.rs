@@ -845,7 +845,10 @@ impl FsState {
         Ok(())
     }
 
-    /// Replace a tag name in a relative path string.
+    /// Replace every component of a relative path equal to `old_tag` with
+    /// `new_tag`. This is the canonical rule for where a tag rename puts
+    /// paths in state; the physical renames in `rename_tag` must touch the
+    /// same components.
     fn replace_tag_in_path(path: &Path, old_tag: &str, new_tag: &str) -> PathBuf {
         let components: Vec<String> = path
             .components()
@@ -885,15 +888,24 @@ impl FsState {
         }
 
         // Collect the unique directory rename operations needed.
-        // For each path containing old_tag as a component, extract the "rename point":
-        // the path prefix up to and including the old_tag component.
-        // E.g., for path "music/rock" renaming tag "music": rename point is "music"
-        // E.g., for path "alt/rock" renaming tag "rock": rename point is "alt/rock"
+        //
+        // A path can carry old_tag in more than one component: the scanner
+        // dedups tag sets, so `rock/rock` holds the tag `rock` once but has
+        // two components. Every occurrence gets its own rename point, so the
+        // physical tree ends up exactly where replace_tag_in_path says it is
+        // in state - and where a rescan of the renamed tree would find it.
+        // Stopping at the first component left inner occurrences on disk
+        // under the old name while state recorded them renamed: files listed
+        // under their tags but unreadable.
+        //
+        // A rename point is the path prefix up to and including one old_tag
+        // component, with that component replaced: "music/rock" renaming
+        // "music" renames "music"; "rock/rock" renaming "rock" renames
+        // "rock" and "rock/rock".
         let mut rename_points: HashSet<(PathBuf, PathBuf)> = HashSet::new();
         for (tag_set, paths) in &self.tagdirs {
             if tag_set.contains(old_tag) {
                 for p in paths {
-                    // Find the component matching old_tag and build the rename pair
                     let mut prefix = PathBuf::new();
                     for component in p.components() {
                         let s = component.as_os_str().to_string_lossy();
@@ -903,14 +915,16 @@ impl FsState {
                                 prefix.parent().map(|p| p.to_path_buf()).unwrap_or_default();
                             new_prefix.push(new_tag);
                             rename_points.insert((prefix.clone(), new_prefix));
-                            break;
                         }
                     }
                 }
             }
         }
 
-        // Sort rename points deepest-first so children are renamed before parents
+        // Deepest first: a nested occurrence is renamed in place before an
+        // ancestor rename carries it along. The other order would move the
+        // ancestor out from under the recorded child path, the child rename
+        // would find nothing to rename, and disk would desync from state.
         let mut rename_list: Vec<(PathBuf, PathBuf)> = rename_points.into_iter().collect();
         rename_list.sort_by(|a, b| {
             let ac = a.0.components().count();
@@ -4007,6 +4021,47 @@ mod tests {
         // Untagged file untouched
         assert_eq!(state.files["readme.txt"].ffn, PathBuf::from("readme.txt"));
         assert!(state.files["readme.txt"].tags.is_empty());
+    }
+
+    // Rename across a repeated tag component: every `rock` occurrence is
+    // renamed, so the ffn still resolves on disk. Rationale:
+    // FsState::rename_tag.
+    #[test]
+    fn rename_tag_repeated_component() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::create_dir_all(root.join("rock/rock")).unwrap();
+        fs::write(root.join("rock/rock/x.mp3"), "x data").unwrap();
+        fs::write(root.join("rock/plain.mp3"), "p data").unwrap();
+        let mut state = scan_to_state(&root);
+
+        state.rename_tag("rock", "jazz", &root).unwrap();
+
+        // Every `rock` component renamed on disk, at both nesting levels.
+        assert!(!root.join("rock").exists());
+        assert!(root.join("jazz/jazz/x.mp3").exists());
+        assert!(root.join("jazz/plain.mp3").exists());
+
+        // State agrees with the disk: the ffn resolves to a readable file.
+        assert_eq!(state.files["x.mp3"].ffn, PathBuf::from("jazz/jazz/x.mp3"));
+        assert_eq!(
+            fs::read_to_string(root.join(&state.files["x.mp3"].ffn)).unwrap(),
+            "x data"
+        );
+        assert_eq!(
+            state.files["x.mp3"].tags,
+            BTreeSet::from(["jazz".to_string()])
+        );
+
+        // Every tagdirs path for the new tag exists on disk.
+        let jazz = BTreeSet::from(["jazz".to_string()]);
+        for d in &state.tagdirs[&jazz] {
+            assert!(
+                root.join(d).is_dir(),
+                "tagdirs path {} missing on disk",
+                d.display()
+            );
+        }
     }
 
     #[test]
