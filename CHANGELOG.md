@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `test -r` no longer reports a file deleted from the source tree as readable; `access` now answers `ENOENT` for it.
 - `create` on a name that is an available tag under the parent fails with `EEXIST` instead of creating a file that shadows the tag dir.
 - `mv` of a tag whose name repeats along a source path (e.g. `rock/rock`) no longer leaves the moved files listed but unreadable.
+- `mv` of a tag no longer leaves a file named like the tag (e.g. `rock` inside `rock`) listed but unreadable.
 
 ### Security
 

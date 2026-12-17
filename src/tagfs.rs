@@ -846,9 +846,10 @@ impl FsState {
     }
 
     /// Replace every component of a relative path equal to `old_tag` with
-    /// `new_tag`. This is the canonical rule for where a tag rename puts
-    /// paths in state; the physical renames in `rename_tag` must touch the
-    /// same components.
+    /// `new_tag`. This is the canonical rule for the directory paths a tag
+    /// rename moves in state (tagdirs); the physical renames in `rename_tag`
+    /// must touch the same components. File ffns keep their basename -
+    /// see [`replace_tag_in_ffn`].
     fn replace_tag_in_path(path: &Path, old_tag: &str, new_tag: &str) -> PathBuf {
         let components: Vec<String> = path
             .components()
@@ -866,6 +867,21 @@ impl FsState {
         } else {
             components.iter().collect()
         }
+    }
+
+    /// Replace every component of a file's ffn equal to `old_tag` with
+    /// `new_tag`, except the basename.
+    ///
+    /// A file's tags come from its parent directories, so every component
+    /// above the basename is a tag component and follows the
+    /// [`replace_tag_in_path`] rule. The basename is the file's on-disk
+    /// name, and a tag rename moves directories, never files, so it must
+    /// survive: rewriting it left the ffn pointing at a path no file
+    /// occupies - the file stayed listed under its tags but unreadable.
+    fn replace_tag_in_ffn(ffn: &Path, old_tag: &str, new_tag: &str) -> PathBuf {
+        let basename = ffn.file_name().unwrap_or(ffn.as_os_str());
+        let parent = ffn.parent().unwrap_or(Path::new(""));
+        Self::replace_tag_in_path(parent, old_tag, new_tag).join(basename)
     }
 
     /// Rename a tag across the entire filesystem.
@@ -968,13 +984,14 @@ impl FsState {
         let file_set = self.by_tags.remove(old_tag).unwrap_or_default();
         self.by_tags.insert(new_tag.to_string(), file_set);
 
-        // Update files: replace tag in tags set and ffn
+        // Update files: swap the tag in the tags set and the ffn (basename
+        // kept - replace_tag_in_ffn).
         for (bn, entry) in self.files.iter_mut() {
             if entry.tags.contains(old_tag) {
                 let old_tags = entry.tags.clone();
                 entry.tags.remove(old_tag);
                 entry.tags.insert(new_tag.to_string());
-                entry.ffn = Self::replace_tag_in_path(&entry.ffn, old_tag, new_tag);
+                entry.ffn = Self::replace_tag_in_ffn(&entry.ffn, old_tag, new_tag);
                 log::debug!(
                     "tag change: {} [{}] -> [{}]",
                     bn,
@@ -3109,6 +3126,15 @@ mod tests {
         assert_eq!(result, PathBuf::from("music/jazz"));
     }
 
+    #[test]
+    fn replace_tag_in_ffn_keeps_basename() {
+        // Directory components follow the every-component rule; the
+        // basename is the file's on-disk name and never changes.
+        let ffn = PathBuf::from("a/rock/b/rock");
+        let result = FsState::replace_tag_in_ffn(&ffn, "rock", "metal");
+        assert_eq!(result, PathBuf::from("a/metal/b/rock"));
+    }
+
     // --- Physical I/O mutation tests (using tempdir) ---
 
     /// Create a physical file and matching FsState for mutation testing.
@@ -4050,6 +4076,46 @@ mod tests {
         );
         assert_eq!(
             state.files["x.mp3"].tags,
+            BTreeSet::from(["jazz".to_string()])
+        );
+
+        // Every tagdirs path for the new tag exists on disk.
+        let jazz = BTreeSet::from(["jazz".to_string()]);
+        for d in &state.tagdirs[&jazz] {
+            assert!(
+                root.join(d).is_dir(),
+                "tagdirs path {} missing on disk",
+                d.display()
+            );
+        }
+    }
+
+    // Rename a tag that is also a file's basename: the file's on-disk name
+    // must survive, so only the directory component of the ffn is rewritten.
+    // Rationale: FsState::replace_tag_in_ffn.
+    #[test]
+    fn rename_tag_basename_equals_tag() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::create_dir_all(root.join("rock")).unwrap();
+        fs::write(root.join("rock/rock"), "y data").unwrap();
+        let mut state = scan_to_state(&root);
+
+        state.rename_tag("rock", "jazz", &root).unwrap();
+
+        // The directory is renamed on disk; the file keeps its name.
+        assert!(!root.join("rock").exists());
+        assert!(root.join("jazz/rock").exists());
+        assert!(!root.join("jazz/jazz").exists());
+
+        // State agrees with the disk: the ffn resolves to a readable file.
+        assert_eq!(state.files["rock"].ffn, PathBuf::from("jazz/rock"));
+        assert_eq!(
+            fs::read_to_string(root.join(&state.files["rock"].ffn)).unwrap(),
+            "y data"
+        );
+        assert_eq!(
+            state.files["rock"].tags,
             BTreeSet::from(["jazz".to_string()])
         );
 

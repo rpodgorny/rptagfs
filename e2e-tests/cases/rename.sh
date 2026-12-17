@@ -102,9 +102,32 @@ tag_rename_repeated_component() {
 		"jazz/jazz/x.mp3" "$(cd "$SRC" && find . -name '*.mp3' | sed 's|^\./||')"
 }
 
+# --- tag rename with a basename equal to the tag -----------------------------
+# A file's basename can equal one of its own tags: `rock/rock` is a file
+# named `rock` inside directory `rock`. A tag rename moves directories, never
+# files, so the on-disk name must survive; if state rewrites it, the file is
+# listed but becomes unreadable.
+tag_rename_basename_equals_tag() {
+	mkdir -p "$SRC/rock"
+	echo "y content" >"$SRC/rock/rock"
+	start_daemon_or_fail "tag rename with a basename equal to the tag"
+	if ! mv "$MNT/rock" "$MNT/jazz"; then
+		tap_fail "tag rename with a basename equal to the tag" "mv failed"
+		return
+	fi
+	assert_eq "the basename-equals-tag file is readable after the tag rename" \
+		"y content" "$(cat "$MNT/_all/rock")"
+	assert_eq "the basename-equals-tag file is readable under the new tag" \
+		"y content" "$(cat "$MNT/jazz/rock")"
+	assert_absent "the old tag is gone" "$MNT/rock" "rock still present"
+	assert_eq "the physical tree keeps the file's on-disk name" \
+		"jazz/rock" "$(cd "$SRC" && find . -type f | sed 's|^\./||')"
+}
+
 add_test rename_file_same_dir
 add_test rename_file_cross_dir_new_name
 add_test rename_file_cross_dir_same_name
 add_test rename_tag_renames_everywhere
 add_test rename_onto_existing_file
 add_plain_test tag_rename_repeated_component
+add_plain_test tag_rename_basename_equals_tag
