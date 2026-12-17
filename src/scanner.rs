@@ -99,39 +99,68 @@ pub fn find_free_bn(bn: &str, start: u32, taken: impl Fn(&str) -> bool) -> (Stri
     }
 }
 
-/// Recursively scan a directory, populating the ScanResult.
-fn scan_dir(
+/// A directory entry awaiting processing by the tree walk: its path relative
+/// to the source root, plus the raw entry from `read_dir`.
+struct PendingEntry {
+    rel_path: PathBuf,
+    entry: fs::DirEntry,
+}
+
+/// Turn one directory's `read_dir` output into pending work items, each
+/// carrying its path relative to the source root. Items come back reversed:
+/// the walk pops from the back of its stack, so the reversal makes entries
+/// process in `read_dir` order. That ordering invariant - and the
+/// subtree-before-sibling pre-order it produces - lives here, shared by the
+/// root seeding and every descent. `parent_rel` may be the empty path (the
+/// source root itself): joining onto an empty path yields the bare name.
+fn pending_entries(dir: fs::ReadDir, parent_rel: &Path) -> Vec<PendingEntry> {
+    let mut items: Vec<PendingEntry> = dir
+        .flatten()
+        .map(|entry| PendingEntry {
+            rel_path: parent_rel.join(entry.file_name()),
+            entry,
+        })
+        .collect();
+    items.reverse();
+    items
+}
+
+/// Walk the whole source tree from `root`, populating `result`.
+///
+/// The traversal is an explicit stack, not recursion: a pathologically deep
+/// source tree would otherwise overflow the stack at mount time.
+/// [`pending_entries`] hands out each directory's entries in reverse
+/// `read_dir` order and the walk pops from the back, which makes the walk a
+/// depth-first pre-order traversal in read_dir order - a directory's whole
+/// subtree is processed before its parent's next sibling - so collision
+/// suffixes and registration order are a deterministic function of the
+/// tree, not of the traversal mechanism.
+fn scan_tree_into(
     root: &Path,
-    rel_dir: &Path,
     show_hidden: bool,
     result: &mut ScanResult,
     // basename -> next .__N index to try, so repeated collisions of the same
     // name do not rescan the run of suffixes already handed out
     next_suffix: &mut HashMap<String, u32>,
 ) {
-    let full_path = root.join(rel_dir);
-    log::debug!("Entering directory: {:?}", full_path);
-    let entries = match fs::read_dir(&full_path) {
+    log::debug!("Entering directory: {:?}", root);
+    let entries = match fs::read_dir(root) {
         Ok(e) => e,
         Err(e) => {
-            log::warn!("Cannot read directory {:?}: {}", full_path, e);
+            log::warn!("Cannot read directory {:?}: {}", root, e);
             return;
         }
     };
 
-    for entry in entries.flatten() {
+    let mut stack: Vec<PendingEntry> = pending_entries(entries, Path::new(""));
+
+    while let Some(PendingEntry { rel_path, entry }) = stack.pop() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
 
         if !show_hidden && name_str.starts_with('.') {
             continue;
         }
-
-        let rel_path = if rel_dir.as_os_str().is_empty() {
-            PathBuf::from(&name)
-        } else {
-            rel_dir.join(&name)
-        };
 
         // read_dir already knows the entry's own type on Linux - it comes back
         // in the directory block - so this costs no syscall. Only a symlink
@@ -148,7 +177,6 @@ fn scan_dir(
             },
         };
 
-        // Only recurse into real directories, never through a symlink
         let is_real_dir = file_type.is_dir();
 
         // Classify following symlinks, like Python's entry.is_dir()/is_file()
@@ -175,11 +203,19 @@ fn scan_dir(
             for tag in &tags {
                 result.by_tags.entry(tag.clone()).or_default();
             }
-            // Only recurse into real directories, not symlinks (avoids infinite loops)
+            // Only descend into real directories, not symlinks (avoids
+            // infinite loops)
             if is_real_dir {
-                scan_dir(root, &rel_path, show_hidden, result, next_suffix);
+                let full = root.join(&rel_path);
+                log::debug!("Entering directory: {:?}", full);
+                match fs::read_dir(&full) {
+                    Ok(children) => stack.extend(pending_entries(children, &rel_path)),
+                    Err(e) => {
+                        log::warn!("Cannot read directory {:?}: {}", full, e);
+                    }
+                }
             } else {
-                log::debug!("Not recursing into symlinked directory: {:?}", rel_path);
+                log::debug!("Not descending into symlinked directory: {:?}", rel_path);
             }
         } else if is_file {
             let tags = file_path_to_tags(&rel_path);
@@ -234,23 +270,18 @@ pub fn scan_tree(root: &Path, show_hidden: bool) -> io::Result<ScanResult> {
         tagdirs: HashMap::new(),
         by_tags: HashMap::new(),
     };
-    scan_dir(
-        root,
-        Path::new(""),
-        show_hidden,
-        &mut result,
-        &mut HashMap::new(),
-    );
+    scan_tree_into(root, show_hidden, &mut result, &mut HashMap::new());
     check_reserved_dirs(&result)?;
     Ok(result)
 }
 
 /// Collect every source directory whose tag set contains a reserved name.
 ///
-/// `tagdirs` keys are exactly the tag sets of real directories - `scan_dir`
-/// registers one per visited directory, empty ones included, and files
-/// register their parent's set - so a key holding a reserved name pinpoints
-/// the offending directory, and its value paths are the physical locations.
+/// `tagdirs` keys are exactly the tag sets of real directories -
+/// `scan_tree_into` registers one per visited directory, empty ones
+/// included, and files register their parent's set - so a key holding a
+/// reserved name pinpoints the offending directory, and its value paths
+/// are the physical locations.
 /// Every depth is covered; see `scan_tree` for why the names are reserved.
 ///
 /// Rejecting the mount is the blunt instrument. Gentler options, in
@@ -521,6 +552,31 @@ mod tests {
             "c".into(),
             "d".into()
         ])));
+    }
+
+    #[test]
+    fn scan_deep_nesting() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        // Guards the iterative walk's correctness at depth, not overflow:
+        // PATH_MAX caps real-path depth far below any stack-overflow depth,
+        // and every intermediate path must stay under PATH_MAX for std to
+        // build it.
+        let depth = 500;
+        let mut nested = root.to_path_buf();
+        for i in 0..depth {
+            nested = nested.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("deep.txt"), "test").unwrap();
+
+        let result = scan_tree(root, false).unwrap();
+
+        assert_eq!(result.files.len(), 1);
+        let entry = &result.files["deep.txt"];
+        assert_eq!(entry.tags.len(), depth);
+        assert!(entry.tags.contains("d0"));
+        assert!(entry.tags.contains(&format!("d{}", depth - 1)));
     }
 
     #[test]
@@ -816,7 +872,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_dir_only_no_files() {
+    fn scan_dirs_without_files() {
         let dir = tempdir().unwrap();
         let root = dir.path();
         fs::create_dir_all(root.join("tag1/tag2")).unwrap();
