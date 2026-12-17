@@ -582,6 +582,20 @@ impl FsState {
         final_tags
     }
 
+    /// The relative ffn of the file with basename `bn` inside the tag-set
+    /// directory `dir`; `dir` is empty for the source root, where the file
+    /// sits at the top level. Consumers: the plain relocation
+    /// ([`FsState::relocate_file`]), the overwrite replace
+    /// ([`FsState::rename_file_onto`]), the retag in
+    /// [`FsState::add_remove_tags`], and the `create` handler.
+    fn ffn_in_dir(dir: &Path, bn: &str) -> PathBuf {
+        if dir.as_os_str().is_empty() {
+            PathBuf::from(bn)
+        } else {
+            dir.join(bn)
+        }
+    }
+
     /// Move a file to its final home under a plain rename, in one physical
     /// step: every guard runs before the first `rename(2)`, and the state
     /// commit happens only after it, so a refused or failed rename leaves
@@ -629,11 +643,7 @@ impl FsState {
         } else {
             self.get_dir_for_tags(final_tags, root)?
         };
-        let final_ffn = if dir.as_os_str().is_empty() {
-            PathBuf::from(new_bn)
-        } else {
-            dir.join(new_bn)
-        };
+        let final_ffn = Self::ffn_in_dir(&dir, new_bn);
 
         // Refuse to clobber a physical file at the final home. The file's
         // own current path is the one exception: when the final home is
@@ -748,11 +758,7 @@ impl FsState {
         // The survivor's final home: the directory of its tag set,
         // created when new.
         let dir = self.get_dir_for_tags(&final_tags, root)?;
-        let final_ffn = if dir.as_os_str().is_empty() {
-            PathBuf::from(new_bn)
-        } else {
-            dir.join(new_bn)
-        };
+        let final_ffn = Self::ffn_in_dir(&dir, new_bn);
 
         let full_old = root.join(&old_ffn);
         let full_displaced = root.join(&displaced_ffn);
@@ -861,11 +867,7 @@ impl FsState {
         let dir = self.get_dir_for_tags(&new_tags, root)?;
 
         // Build new ffn
-        let new_ffn = if dir.as_os_str().is_empty() {
-            PathBuf::from(bn)
-        } else {
-            dir.join(bn)
-        };
+        let new_ffn = Self::ffn_in_dir(&dir, bn);
 
         // Check physical destination doesn't exist (unless it's the same file)
         if new_ffn != old_ffn {
@@ -2231,11 +2233,7 @@ impl Filesystem for TagFs {
                 .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))?;
 
             // Build physical path
-            let ffn = if dir.as_os_str().is_empty() {
-                PathBuf::from(&name_str)
-            } else {
-                dir.join(&name_str)
-            };
+            let ffn = FsState::ffn_in_dir(&dir, &name_str);
             let full_path = self.root.join(&ffn);
 
             // Physical create
