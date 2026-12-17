@@ -232,3 +232,11 @@ It ships with an extensive unit/integration test suite (`cargo test`).
   view and on disk.
 - Symlinked directories are listed as tag directories but are **not** recursed
   into (avoiding symlink loops); broken symlinks are skipped.
+
+## License
+
+rptagfs is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, version 3 of the License. See [LICENSE](LICENSE) for the full text.
+
+Copyright (C) 2019-2026 Radek Podgorny
