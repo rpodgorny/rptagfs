@@ -1845,13 +1845,35 @@ impl Filesystem for TagFs {
         })
     }
 
-    async fn access(&self, _req: Request, inode: u64, _mask: u32) -> FuseResult<()> {
-        let state = self.state.read().unwrap();
-        match state.inode_table.get(inode) {
-            Some(InodeEntry::Dir(_)) | Some(InodeEntry::SpecialDir(_)) => Ok(()),
-            Some(InodeEntry::File(_)) => Ok(()),
-            None => Err(libc::ENOENT.into()),
-        }
+    async fn access(&self, _req: Request, inode: u64, mask: u32) -> FuseResult<()> {
+        block_in_place(|| {
+            log::debug!("access: inode {} mask {}", inode, mask);
+            let state = self.state.read().unwrap();
+            match state.inode_table.get(inode) {
+                // Directories are virtual tag containers with no single
+                // on-disk location, so inode-table membership is the check.
+                Some(InodeEntry::Dir(_)) | Some(InodeEntry::SpecialDir(_)) => Ok(()),
+                Some(InodeEntry::File(basename)) => {
+                    let full_path = self.resolve_file_path(basename, &state)?;
+                    let path_c = std::ffi::CString::new(full_path.as_os_str().as_encoded_bytes())
+                        .map_err(|_| Errno::from(libc::EINVAL))?;
+                    // faccessat is blocking, so the read guard is held across
+                    // it (as in open/setattr): a replace rename serializes
+                    // against the write guard, so the check lands on the file
+                    // this inode denotes, not a different one that took its
+                    // path in between. A file deleted from the source tree
+                    // after the scan surfaces as ENOENT instead of a false Ok.
+                    let ret =
+                        unsafe { libc::faccessat(libc::AT_FDCWD, path_c.as_ptr(), mask as i32, 0) };
+                    if ret != 0 {
+                        let err = std::io::Error::last_os_error();
+                        return Err(Errno::from(err.raw_os_error().unwrap_or(libc::EIO)));
+                    }
+                    Ok(())
+                }
+                None => Err(libc::ENOENT.into()),
+            }
+        })
     }
 
     async fn statfs(&self, _req: Request, _inode: u64) -> FuseResult<ReplyStatFs> {
@@ -5957,6 +5979,31 @@ mod tests {
         let state = tagfs.state.read().unwrap();
         let result = tagfs.file_attr(ino, "song.mp3", &state);
         assert!(result.is_err());
+    }
+
+    /// `access` must check the physical file, not just inode-table
+    /// membership: a file deleted from the source after the scan has to
+    /// surface as ENOENT so `test -r` / `os.access` stop reporting it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn external_delete_access_reports_enoent() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+        let song_ino = file_ino(&tagfs, "song.mp3");
+
+        // Sanity: an existing file passes access.
+        assert!(tagfs
+            .access(req(), song_ino, libc::R_OK as u32)
+            .await
+            .is_ok());
+
+        fs::remove_file(root.join("music/song.mp3")).unwrap();
+
+        let err = tagfs
+            .access(req(), song_ino, libc::R_OK as u32)
+            .await
+            .unwrap_err();
+        assert_eq!(err, libc::ENOENT.into());
     }
 
     /// A file deleted behind our back is still listed, with placeholder
