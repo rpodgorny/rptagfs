@@ -562,66 +562,135 @@ impl FsState {
         Ok(rel_path)
     }
 
-    /// Rename a file (change basename only, no tag changes).
-    fn rename_file(&mut self, old_bn: &str, new_bn: &str, root: &Path) -> std::io::Result<()> {
-        // Check new basename doesn't already exist
-        if self.files.contains_key(new_bn) {
-            return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
-        }
+    /// The final tag set of a file being renamed: the destination's tag
+    /// set added, the source's removed, and the memberships outside the
+    /// two surviving, applied to the file's actual tags.
+    ///
+    /// Both rename paths compute the survivor's tags this way - the plain
+    /// relocation in `TagFs::rename_common` and the overwrite replace in
+    /// [`FsState::rename_file_onto`] (ADR 0002) - so tag behaviour never
+    /// depends on whether the destination existed. `old_base` and
+    /// `new_base` are the retag baselines of the source and destination
+    /// parents ([`FsState::retag_baseline`]).
+    fn survivor_tags(
+        file_tags: &BTreeSet<String>,
+        old_base: &BTreeSet<String>,
+        new_base: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let mut final_tags: BTreeSet<String> = file_tags.difference(old_base).cloned().collect();
+        final_tags.extend(new_base.iter().cloned());
+        final_tags
+    }
 
+    /// Move a file to its final home under a plain rename, in one physical
+    /// step: every guard runs before the first `rename(2)`, and the state
+    /// commit happens only after it, so a refused or failed rename leaves
+    /// disk and state exactly as they were. `TagFs::rename_common`'s plain
+    /// path is the consumer; it used to commit twice - rename the basename,
+    /// then retag - and a retag refusal after the first commit left the
+    /// file renamed but not moved.
+    ///
+    /// The overwrite path ([`FsState::rename_file_onto`]) keeps its own
+    /// ordering: ADR 0002 puts its atomic replace first, and the move to
+    /// the final home is a separate, later step there.
+    ///
+    /// Contract: `old_bn` exists and `final_tags` is the survivor's final
+    /// tag set ([`FsState::survivor_tags`]). A `new_bn` differing from
+    /// `old_bn` is free in the files map - the caller's denotation checks
+    /// establish that; a same-name call (`new_bn == old_bn`) is a pure
+    /// retag and the file is its own destination. A refusal can leave the
+    /// final tag set's directory pre-created, the same harmless leak
+    /// `add_remove_tags` has.
+    fn relocate_file(
+        &mut self,
+        old_bn: &str,
+        new_bn: &str,
+        final_tags: &BTreeSet<String>,
+        root: &Path,
+    ) -> std::io::Result<()> {
         let entry = self
             .files
             .get(old_bn)
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
         let old_ffn = entry.ffn.clone();
-        let tags = entry.tags.clone();
+        let old_tags = entry.tags.clone();
 
-        // Compute new physical path by replacing basename
-        let new_ffn = if let Some(parent) = old_ffn.parent() {
-            if parent.as_os_str().is_empty() {
-                PathBuf::from(new_bn)
-            } else {
-                parent.join(new_bn)
-            }
+        // The final home. An unchanged tag set keeps the file's current
+        // directory: a plain rename only re-bases the name, and moving to
+        // the tag set's first registered directory would relocate the file
+        // in multi-path layouts (`rock/` and `rock/rock/` are both the tag
+        // set `{rock}`). A changed tag set moves the file to its new tags'
+        // directory, created when new.
+        let dir = if final_tags == &old_tags {
+            old_ffn
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_default()
         } else {
+            self.get_dir_for_tags(final_tags, root)?
+        };
+        let final_ffn = if dir.as_os_str().is_empty() {
             PathBuf::from(new_bn)
+        } else {
+            dir.join(new_bn)
         };
 
-        // Check physical destination doesn't exist
-        let full_new = root.join(&new_ffn);
-        if full_new.exists() {
-            return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+        // Refuse to clobber a physical file at the final home. The file's
+        // own current path is the one exception: when the final home is
+        // where the file already is, there is nothing to move.
+        if final_ffn != old_ffn {
+            let full_final = root.join(&final_ffn);
+            if full_final.exists() {
+                return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+            }
+
+            // The one physical step: the file lands in its final home in
+            // a single rename(2). A failure here leaves state untouched.
+            std::fs::rename(root.join(&old_ffn), &full_final)?;
         }
 
-        // Physical rename
-        let full_old = root.join(&old_ffn);
-        std::fs::rename(&full_old, &full_new)?;
-
-        // Update state
+        // Commit: the file stands at its final home under the new basename,
+        // carrying the final tag set. These steps cannot fail, so within
+        // the process the move and the state either both happen or neither
+        // does, and a crash leaves a single file on disk - at the old or
+        // the final path - that a rescan reconciles.
         let mut entry = self.files.remove(old_bn).unwrap();
-        entry.ffn = new_ffn;
+        entry.ffn = final_ffn;
+        entry.tags = final_tags.clone();
         self.files.insert(new_bn.to_string(), entry);
-
-        // Update by_tags
-        for tag in &tags {
+        for tag in &old_tags {
             if let Some(set) = self.by_tags.get_mut(tag) {
                 set.remove(old_bn);
-                set.insert(new_bn.to_string());
             }
+        }
+        for tag in final_tags {
+            self.by_tags
+                .entry(tag.clone())
+                .or_default()
+                .insert(new_bn.to_string());
         }
 
         // Move the inode number to the new basename so references the
         // kernel still holds (cached dentries, open fds, dir snapshots)
-        // keep resolving. A file that was never looked up gets no inode;
-        // the next lookup allocates one.
+        // keep resolving (ADR 0001). A file that was never looked up gets
+        // no inode; the next lookup allocates one.
         self.inode_table.rename_file(old_bn, new_bn);
 
-        log::debug!(
-            "tag change: {} renamed to {} [{}]",
-            old_bn,
-            new_bn,
-            fmt_tags(&tags)
-        );
+        if old_bn != new_bn {
+            log::debug!(
+                "tag change: {} renamed to {} [{}]",
+                old_bn,
+                new_bn,
+                fmt_tags(final_tags)
+            );
+        } else if *final_tags != old_tags {
+            log::debug!(
+                "tag change: {} [{}] -> [{}]",
+                old_bn,
+                fmt_tags(&old_tags),
+                fmt_tags(final_tags)
+            );
+        }
 
         Ok(())
     }
@@ -630,11 +699,11 @@ impl FsState {
     /// `rename(2)` overwrite semantics (ADR 0002). The displaced file
     /// dies: state, tag membership, physical file, inode number.
     ///
-    /// The survivor's final tag set is the same difference the plain
-    /// rename path applies (`add_remove_tags`): its tags outside the
-    /// source and destination tag sets survive, so an overwrite rename
-    /// keeps the memberships a rename to a free name would keep, and
-    /// the survivor lands in the directory of the resulting tag set.
+    /// The survivor's final tag set is [`FsState::survivor_tags`], the
+    /// same difference the plain rename path applies: its tags outside
+    /// the source and destination tag sets survive, so an overwrite
+    /// rename keeps the memberships a rename to a free name would keep,
+    /// and the survivor lands in the directory of the resulting tag set.
     ///
     /// The caller reaches this only when the destination basename is
     /// visible under the destination parent, so the displaced file is
@@ -674,11 +743,7 @@ impl FsState {
         let displaced_ffn = displaced.ffn.clone();
         let displaced_tags = displaced.tags.clone();
 
-        // The survivor's final tag set: the same difference the plain
-        // path applies, so memberships outside the source and destination
-        // directories survive.
-        let mut final_tags: BTreeSet<String> = old_tags.difference(old_base).cloned().collect();
-        final_tags.extend(new_base.iter().cloned());
+        let final_tags = FsState::survivor_tags(&old_tags, old_base, new_base);
 
         // The survivor's final home: the directory of its tag set,
         // created when new.
@@ -1373,7 +1438,7 @@ impl TagFs {
 
             // File rename/retag
 
-            let survivor: &str = if name_str != new_name_str {
+            if name_str != new_name_str {
                 // The destination decides what a taken name means here,
                 // by the same denotation rule lookup uses:
                 //
@@ -1414,26 +1479,27 @@ impl TagFs {
                         }
                     }
                 }
+            }
 
-                // Basename changed and the destination is free (every
-                // taken name returned above): rename the file first.
-                state
-                    .rename_file(&name_str, &new_name_str, &self.root)
-                    .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))?;
-                new_name_str.as_str()
-            } else {
-                // Same basename: a pure retag - the file is its own
-                // destination and can never collide with itself.
-                name_str.as_str()
-            };
+            // The survivor's final tag set: the destination's tag set added,
+            // the source's removed, and the memberships outside the two
+            // surviving - the difference both rename paths apply (ADR 0002).
+            let final_tags =
+                FsState::survivor_tags(&state.files[&name_str].tags, &old_tags, &new_tags);
 
-            // Retag the survivor toward the destination's tag set.
-            let tags_to_add: BTreeSet<String> = new_tags.difference(&old_tags).cloned().collect();
-            let tags_to_remove: BTreeSet<String> =
-                old_tags.difference(&new_tags).cloned().collect();
-            if !tags_to_add.is_empty() || !tags_to_remove.is_empty() {
+            // One relocation: every guard runs before the first physical
+            // step and the state commit only after it, so a refused rename
+            // leaves the file exactly where it was. The plain path used to
+            // commit twice - rename the basename, then retag - and a retag
+            // refusal after the first commit left the file renamed but not
+            // moved. The overwrite path above keeps its own ordering: its
+            // atomic replace has to be the first physical step (ADR 0002).
+            //
+            // A same-name rename with no tag difference is a no-op: the
+            // file is its own destination and can never collide with itself.
+            if name_str != new_name_str || final_tags != state.files[&name_str].tags {
                 state
-                    .add_remove_tags(survivor, &tags_to_add, &tags_to_remove, &self.root)
+                    .relocate_file(&name_str, &new_name_str, &final_tags, &self.root)
                     .map_err(|e| Errno::from(e.raw_os_error().unwrap_or(libc::EIO)))?;
             }
 
@@ -3143,15 +3209,19 @@ mod tests {
         scan_to_state(root)
     }
 
-    // --- rename_file tests ---
+    // --- relocate_file tests ---
 
     #[test]
-    fn rename_file_basic() {
+    fn relocate_file_basic() {
         let dir = tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let mut state = make_physical_state(&root);
 
-        state.rename_file("song.mp3", "track.mp3", &root).unwrap();
+        // A basename-only rename: the final tag set is the file's own.
+        let final_tags = BTreeSet::from(["music".to_string()]);
+        state
+            .relocate_file("song.mp3", "track.mp3", &final_tags, &root)
+            .unwrap();
 
         // Physical file moved
         assert!(!root.join("music/song.mp3").exists());
@@ -3179,44 +3249,63 @@ mod tests {
     }
 
     #[test]
-    fn rename_file_collision() {
+    fn relocate_file_nonexistent() {
         let dir = tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let mut state = make_physical_state(&root);
 
-        // Renaming to an existing basename should fail
         let err = state
-            .rename_file("song.mp3", "heavy.mp3", &root)
+            .relocate_file("nope.txt", "new.txt", &BTreeSet::new(), &root)
             .unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
-
-        // Original file unchanged
-        assert!(root.join("music/song.mp3").exists());
-        assert!(state.files.contains_key("song.mp3"));
-    }
-
-    #[test]
-    fn rename_file_nonexistent() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().to_path_buf();
-        let mut state = make_physical_state(&root);
-
-        let err = state.rename_file("nope.txt", "new.txt", &root).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
     }
 
     #[test]
-    fn rename_file_untagged() {
+    fn relocate_file_untagged() {
         let dir = tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let mut state = make_physical_state(&root);
 
-        state.rename_file("readme.txt", "notes.txt", &root).unwrap();
+        state
+            .relocate_file("readme.txt", "notes.txt", &BTreeSet::new(), &root)
+            .unwrap();
 
         assert!(!root.join("readme.txt").exists());
         assert!(root.join("notes.txt").exists());
         assert!(state.files.contains_key("notes.txt"));
         assert!(state.files["notes.txt"].tags.is_empty());
+    }
+
+    /// A physical file state does not know under the destination basename
+    /// sits at the final home: the relocation refuses with EEXIST before
+    /// the first physical step. The old two-step plain path committed the
+    /// basename rename first, and the retag refusal after it left the
+    /// file renamed but not moved.
+    #[test]
+    fn relocate_file_refuses_occupied_final_home() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut state = make_physical_state(&root);
+
+        // Untracked data at the final home, unknown to state under that name.
+        fs::write(root.join("photos/new.mp3"), "stranger").unwrap();
+
+        let final_tags = BTreeSet::from(["photos".to_string()]);
+        let err = state
+            .relocate_file("song.mp3", "new.mp3", &final_tags, &root)
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
+
+        // Nothing moved: source and state untouched.
+        assert!(root.join("music/song.mp3").exists());
+        assert!(!root.join("music/new.mp3").exists());
+        assert!(state.files.contains_key("song.mp3"));
+        assert!(!state.files.contains_key("new.mp3"));
+        assert_eq!(state.files["song.mp3"].ffn, PathBuf::from("music/song.mp3"));
+        assert_eq!(
+            fs::read_to_string(root.join("photos/new.mp3")).unwrap(),
+            "stranger"
+        );
     }
 
     // --- add_remove_tags tests ---
@@ -3525,7 +3614,7 @@ mod tests {
         assert!(root.join("alpha/beta").is_dir());
     }
 
-    // --- Integration-style: rename_file + add_remove_tags combined ---
+    // --- Integration-style: rename + retag in one step ---
 
     #[test]
     fn rename_and_retag_file() {
@@ -3533,12 +3622,11 @@ mod tests {
         let root = dir.path().to_path_buf();
         let mut state = make_physical_state(&root);
 
-        // Rename song.mp3 -> track.mp3 and move from music to photos
-        state.rename_file("song.mp3", "track.mp3", &root).unwrap();
-        let to_add = BTreeSet::from(["photos".to_string()]);
-        let to_remove = BTreeSet::from(["music".to_string()]);
+        // Rename song.mp3 -> track.mp3 and move from music to photos in
+        // one relocation.
+        let final_tags = BTreeSet::from(["photos".to_string()]);
         state
-            .add_remove_tags("track.mp3", &to_add, &to_remove, &root)
+            .relocate_file("song.mp3", "track.mp3", &final_tags, &root)
             .unwrap();
 
         assert!(!root.join("music/song.mp3").exists());
@@ -4233,11 +4321,9 @@ mod tests {
         let mut state = make_physical_state(&root);
 
         // Change basename AND tags: heavy.mp3 -> riff.mp3, from {music,rock} to {photos}
-        state.rename_file("heavy.mp3", "riff.mp3", &root).unwrap();
-        let to_add = BTreeSet::from(["photos".to_string()]);
-        let to_remove = BTreeSet::from(["music".to_string(), "rock".to_string()]);
+        let final_tags = BTreeSet::from(["photos".to_string()]);
         state
-            .add_remove_tags("riff.mp3", &to_add, &to_remove, &root)
+            .relocate_file("heavy.mp3", "riff.mp3", &final_tags, &root)
             .unwrap();
 
         // Physical: old gone, new exists
@@ -4454,23 +4540,6 @@ mod tests {
     }
 
     #[test]
-    fn rename_file_same_name_is_eexist() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().to_path_buf();
-        let mut state = make_physical_state(&root);
-
-        // rename_file("song.mp3", "song.mp3") — files.contains_key("song.mp3") is true → EEXIST
-        let err = state
-            .rename_file("song.mp3", "song.mp3", &root)
-            .unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
-
-        // File unchanged
-        assert!(root.join("music/song.mp3").exists());
-        assert!(state.files.contains_key("song.mp3"));
-    }
-
-    #[test]
     fn rename_tag_untagged_files_unaffected() {
         let dir = tempdir().unwrap();
         let root = dir.path().to_path_buf();
@@ -4625,7 +4694,10 @@ mod tests {
         let root = dir.path().to_path_buf();
         let mut state = make_physical_state(&root);
 
-        state.rename_file("song.mp3", "track.mp3", &root).unwrap();
+        let final_tags = BTreeSet::from(["music".to_string()]);
+        state
+            .relocate_file("song.mp3", "track.mp3", &final_tags, &root)
+            .unwrap();
         state.rename_tag("music", "audio", &root).unwrap();
 
         assert_eq!(
@@ -4785,13 +4857,16 @@ mod tests {
     // --- Inode consistency ---
 
     #[test]
-    fn rename_file_inode_consistency() {
+    fn relocate_file_inode_consistency() {
         let dir = tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let mut state = make_physical_state(&root);
 
         let ino = state.inode_table.get_or_alloc_file("song.mp3");
-        state.rename_file("song.mp3", "track.mp3", &root).unwrap();
+        let final_tags = BTreeSet::from(["music".to_string()]);
+        state
+            .relocate_file("song.mp3", "track.mp3", &final_tags, &root)
+            .unwrap();
 
         // The number survives the rename, keyed by the new basename with
         // the payload updated — stale kernel references keep resolving.
@@ -4812,14 +4887,17 @@ mod tests {
     }
 
     #[test]
-    fn rename_file_unallocated_source_allocates_nothing() {
+    fn relocate_file_unallocated_source_allocates_nothing() {
         let dir = tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let mut state = make_physical_state(&root);
 
         // song.mp3 was never looked up: no inode exists for it.
         let next = state.inode_table.next_inode;
-        state.rename_file("song.mp3", "track.mp3", &root).unwrap();
+        let final_tags = BTreeSet::from(["music".to_string()]);
+        state
+            .relocate_file("song.mp3", "track.mp3", &final_tags, &root)
+            .unwrap();
 
         assert_eq!(state.inode_table.next_inode, next);
         assert!(!state.inode_table.file_to_inode.contains_key("track.mp3"));
@@ -5132,6 +5210,179 @@ mod tests {
             Some(InodeEntry::File(bn)) => assert_eq!(bn, "heavy.mp3"),
             other => panic!("Expected File(\"heavy.mp3\"), got {:?}", other),
         }
+    }
+
+    /// A plain rename whose destination basename is free, but whose final
+    /// home holds a physical file state does not know under that name,
+    /// must refuse with EEXIST before the first physical step. The shape
+    /// comes from a scanner-suffixed duplicate: the duplicate keeps its
+    /// suffixed basename while its ffn stays put, so a physical file sits
+    /// at the rename target. The plain path used to commit the basename
+    /// rename first and then let the retag fail, leaving the file renamed
+    /// but not moved.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn plain_rename_to_occupied_final_home_is_eexist() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+        let photos_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["photos".to_string()]));
+
+        // Simulate the scanner's suffixing: the file at photos/new.mp3
+        // carries the basename new.__1.mp3 in state, while its physical
+        // path is the rename target.
+        fs::write(root.join("photos/new.mp3"), "duplicate").unwrap();
+        {
+            let mut state = tagfs.state.write().unwrap();
+            state.files.insert(
+                "new.__1.mp3".to_string(),
+                FileEntry {
+                    ffn: PathBuf::from("photos/new.mp3"),
+                    tags: BTreeSet::from(["photos".to_string()]),
+                },
+            );
+            state
+                .by_tags
+                .entry("photos".to_string())
+                .or_default()
+                .insert("new.__1.mp3".to_string());
+        }
+
+        let err = tagfs
+            .rename(
+                req(),
+                music_ino,
+                OsStr::new("song.mp3"),
+                photos_ino,
+                OsStr::new("new.mp3"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, Errno::from(libc::EEXIST));
+
+        // The refused rename leaves the source file alone: disk and state.
+        assert_eq!(
+            fs::read_to_string(root.join("music/song.mp3")).unwrap(),
+            "song data"
+        );
+        assert!(!root.join("music/new.mp3").exists());
+        let state = tagfs.state.read().unwrap();
+        assert_eq!(state.files["song.mp3"].ffn, PathBuf::from("music/song.mp3"));
+        assert!(!state.files.contains_key("new.mp3"));
+        // The untracked file at the final home is untouched.
+        assert_eq!(
+            fs::read_to_string(root.join("photos/new.mp3")).unwrap(),
+            "duplicate"
+        );
+    }
+
+    /// A same-name rename under a different parent is a pure retag: the
+    /// file moves to the destination tag set's directory and keeps its
+    /// basename, its inode number, and the memberships outside the two
+    /// tag sets.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rename_same_name_cross_dir_retags() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let tagfs = make_test_tagfs(&root);
+
+        let music_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["music".to_string()]));
+        let photos_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["photos".to_string()]));
+        let ino = file_ino(&tagfs, "song.mp3");
+
+        tagfs
+            .rename(
+                req(),
+                music_ino,
+                OsStr::new("song.mp3"),
+                photos_ino,
+                OsStr::new("song.mp3"),
+            )
+            .await
+            .unwrap();
+
+        // The file landed in the destination tag set's directory.
+        assert!(root.join("photos/song.mp3").exists());
+        assert!(!root.join("music/song.mp3").exists());
+
+        let state = tagfs.state.read().unwrap();
+        let song = &state.files["song.mp3"];
+        assert_eq!(song.tags, BTreeSet::from(["photos".to_string()]));
+        assert_eq!(song.ffn, PathBuf::from("photos/song.mp3"));
+        assert!(state.by_tags["photos"].contains("song.mp3"));
+        assert!(!state.by_tags["music"].contains("song.mp3"));
+        // The inode number survived the move.
+        match state.inode_table.get(ino) {
+            Some(InodeEntry::File(bn)) => assert_eq!(bn, "song.mp3"),
+            other => panic!("Expected File(\"song.mp3\"), got {:?}", other),
+        }
+    }
+
+    /// A plain rename that leaves the tag set unchanged keeps the file in
+    /// its current directory. `rock/` and `rock/rock/` are both the tag set
+    /// `{rock}`, and `get_dir_for_tags` returns the first registered
+    /// directory for a set - so a file physically in `rock/rock/` must not be
+    /// pulled to `rock/` by an in-place rename that does not change its tags.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn plain_rename_with_unchanged_tags_keeps_the_directory() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        // Repeated-component layout: rock/ and rock/rock/ carry the same tag
+        // set {rock}; the file lives physically in rock/rock/.
+        fs::create_dir_all(root.join("rock/rock")).unwrap();
+        fs::write(root.join("rock/rock/x.mp3"), "x data").unwrap();
+        let scan = crate::scanner::scan_tree(&root, false).unwrap();
+        let tagfs = TagFs::new(root.clone(), scan);
+
+        let rock_ino = tagfs
+            .state
+            .write()
+            .unwrap()
+            .inode_table
+            .get_or_alloc_dir(&BTreeSet::from(["rock".to_string()]));
+
+        tagfs
+            .rename(
+                req(),
+                rock_ino,
+                OsStr::new("x.mp3"),
+                rock_ino,
+                OsStr::new("y.mp3"),
+            )
+            .await
+            .unwrap();
+
+        // The tag set is unchanged, so the file keeps its directory.
+        assert!(root.join("rock/rock/y.mp3").exists());
+        assert!(!root.join("rock/y.mp3").exists());
+        assert!(!root.join("rock/rock/x.mp3").exists());
+        let state = tagfs.state.read().unwrap();
+        assert_eq!(state.files["y.mp3"].ffn, PathBuf::from("rock/rock/y.mp3"));
+        assert_eq!(
+            state.files["y.mp3"].tags,
+            BTreeSet::from(["rock".to_string()])
+        );
     }
 
     /// A physical file at the survivor's final path that state does not

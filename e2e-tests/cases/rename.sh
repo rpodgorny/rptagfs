@@ -81,6 +81,26 @@ rename_onto_existing_file() {
 	assert_src_count "overwrite replaces exactly one physical file" "pic.jpg" 1
 }
 
+# --- plain rename to an occupied final home ---------------------------------
+# The destination basename is free, but a physical file the filesystem does
+# not know sits at the destination path (written into the source behind the
+# daemon). The rename must refuse with EEXIST and leave the source file
+# alone: committing the basename rename before the retag refusal leaves the
+# file renamed but not moved.
+rename_to_occupied_destination_is_refused() {
+	echo "stranger content" >"$SRC/photos/new.mp3"
+	assert_errno "plain rename to an occupied destination is refused" EEXIST \
+		mv "$MNT/music/song.mp3" "$MNT/photos/new.mp3"
+	assert_eq "the refused rename leaves the source readable" \
+		"song content" "$(cat "$MNT/music/song.mp3")"
+	assert_absent "the refused rename leaves no partial rename" \
+		"$MNT/music/new.mp3" "new.mp3 appeared under music"
+	assert_eq "the untracked file is untouched" \
+		"stranger content" "$(cat "$SRC/photos/new.mp3")"
+	assert_absent "the source tree keeps the original file" \
+		"$SRC/music/new.mp3" "src/music/new.mp3 appeared"
+}
+
 # --- tag rename with a repeated component ------------------------------------
 # A source path can repeat a tag name: `rock/rock` is one tag spread over
 # two components. The rename must touch every occurrence; if any is left
@@ -129,5 +149,6 @@ add_test rename_file_cross_dir_new_name
 add_test rename_file_cross_dir_same_name
 add_test rename_tag_renames_everywhere
 add_test rename_onto_existing_file
+add_test rename_to_occupied_destination_is_refused
 add_plain_test tag_rename_repeated_component
 add_plain_test tag_rename_basename_equals_tag

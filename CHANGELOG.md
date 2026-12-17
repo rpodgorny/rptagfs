@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `mv` that fails because the destination path holds a file the filesystem does not know no longer renames the source file.
+
 ### Security
 
 ## [0.3.1] - 2026-12-17
